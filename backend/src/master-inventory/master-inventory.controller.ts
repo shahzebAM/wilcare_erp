@@ -33,6 +33,13 @@ function catalogQuantity(value: unknown, fallback: number): number {
   return Number.isNaN(quantity) ? fallback : quantity;
 }
 
+function catalogPurchasePrice(value: unknown): number | null {
+  if (value == null) return null;
+  if (typeof value === 'string')
+    return value.trim() ? parseFloat(value) || 0 : null;
+  return typeof value === 'number' ? value || 0 : 0;
+}
+
 @Controller() 
 @UseGuards(LegacyErpAuthGuard)
 @LegacyErpAccess('inventory')
@@ -168,7 +175,7 @@ export class MasterInventoryController {
             name: data.name,
             sku: data.sku,
             category: data.category || 'General',
-            purchasePrice: parseFloat(data.purchasePrice) || 0,
+            purchasePrice: catalogPurchasePrice(input.purchasePrice),
             sellingPrice: parseFloat(data.sellingPrice) || 0,
             minQuantity: catalogQuantity(input.minQuantity, 10),
             reorderLevel: catalogQuantity(input.reorderLevel, 20),
@@ -253,11 +260,11 @@ export class MasterInventoryController {
       cleanData.createdAt = new Date(cleanData.createdAt);
     if (cleanData.deletedAt)
       cleanData.deletedAt = new Date(cleanData.deletedAt);
-    if (cleanData.purchasePrice !== undefined)
-      cleanData.purchasePrice = parseFloat(cleanData.purchasePrice) || 0;
     if (cleanData.sellingPrice !== undefined)
       cleanData.sellingPrice = parseFloat(cleanData.sellingPrice) || 0;
     const input = object(cleanData);
+    if (input.purchasePrice !== undefined)
+      input.purchasePrice = catalogPurchasePrice(input.purchasePrice);
     if (input.minQuantity !== undefined)
       input.minQuantity = catalogQuantity(input.minQuantity, 10);
     if (input.reorderLevel !== undefined)

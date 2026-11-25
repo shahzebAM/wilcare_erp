@@ -668,7 +668,9 @@ export class FinanceService implements OnModuleDestroy {
             unitCost: unitCost.toFixed(6),
             costSource: product.landedCostReference
               ? 'APPROVED_LANDED_REFERENCE'
-              : 'MANUAL_COST_REFERENCE',
+              : product.purchasePrice == null
+                ? 'MISSING_COST_REFERENCE'
+                : 'MANUAL_COST_REFERENCE',
           },
         ];
       });

@@ -271,12 +271,33 @@ export function journalEntryMemo(value: unknown): string | null {
   return value.trim() || null;
 }
 
+export function journalLineSignatures(
+  values: {
+    code: string;
+    debit: Prisma.Decimal | string;
+    credit: Prisma.Decimal | string;
+    memo?: string | null;
+  }[],
+) {
+  return values
+    .map((line) =>
+      JSON.stringify([
+        line.code,
+        new Prisma.Decimal(line.debit).toFixed(2),
+        new Prisma.Decimal(line.credit).toFixed(2),
+        journalEntryMemo(line.memo),
+      ]),
+    )
+    .sort()
+    .join('|');
+}
+
 export async function postJournal(
   tx: Tx,
   company: string,
   actor: Actor,
   input: JournalInput,
-): Promise<unknown> {
+) {
   // An invoice can split each of its 200 items across three roles plus two controls.
   const maxEntries =
     input.sourceType === 'INVOICE'
@@ -344,37 +365,18 @@ export async function postJournal(
     include: { entries: { include: { account: true } } },
   });
   if (existing) {
-    const signatures = (
-      values: {
-        code: string;
-        debit: Prisma.Decimal;
-        credit: Prisma.Decimal;
-        memo?: string | null;
-      }[],
-    ) =>
-      values
-        .map((line) =>
-          JSON.stringify([
-            line.code,
-            line.debit.toFixed(2),
-            line.credit.toFixed(2),
-            journalEntryMemo(line.memo),
-          ]),
-        )
-        .sort()
-        .join('|');
     if (
       existing.sourceType !== input.sourceType ||
       existing.sourceId !== input.sourceId ||
       existing.memo !== input.memo ||
       existing.date.getTime() !== input.date.getTime() ||
       existing.status !== 'POSTED' ||
-      signatures(
+      journalLineSignatures(
         existing.entries.map((entry) => ({
           ...entry,
           code: entry.account.code,
         })),
-      ) !== signatures(lines)
+      ) !== journalLineSignatures(lines)
     ) {
       throw new ConflictException(
         'This source has already been posted with different journal data.',

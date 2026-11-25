@@ -139,6 +139,41 @@ describe('legacy inventory mutations with tracked stock', () => {
     });
   });
 
+  it.each([
+    [undefined, null],
+    [null, null],
+    ['', null],
+    ['  ', null],
+    ['0', 0],
+    ['24.55', 24.55],
+  ])('saves new item cost %p as %p', async (purchasePrice, expected) => {
+    await expect(
+      controller.createProduct({
+        company: 'Surgicom',
+        name: 'Item',
+        sku: 'MED-5',
+        purchasePrice,
+      }),
+    ).resolves.toMatchObject({ purchasePrice: expected });
+  });
+
+  it('clears a saved cost explicitly and leaves it alone on an unrelated patch', async () => {
+    database.product.findUnique.mockResolvedValue({
+      ...product,
+      purchasePrice: 24,
+    });
+    await controller.updateProduct('1', { purchasePrice: '' });
+    await controller.updateProduct('1', { name: 'Updated item' });
+    expect(database.product.update).toHaveBeenNthCalledWith(1, {
+      where: { id: 1 },
+      data: { purchasePrice: null },
+    });
+    expect(database.product.update).toHaveBeenNthCalledWith(2, {
+      where: { id: 1 },
+      data: { name: 'Updated item' },
+    });
+  });
+
   it('clears nullable details without touching Master Quantity and keeps the blank quantity defaults', async () => {
     await expect(
       controller.updateProduct('1', {

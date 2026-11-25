@@ -24,6 +24,7 @@ function mockDatabase() {
     customer: { findFirst: jest.fn(), findMany: jest.fn() },
     supplier: { findFirst: jest.fn(), findMany: jest.fn() },
     accountingJournal: {
+      findFirst: jest.fn(),
       findMany: jest.fn(),
       findUnique: jest.fn(),
       create: jest.fn(),
@@ -187,6 +188,258 @@ describe('Internal Books accounting safeguards', () => {
           },
         }),
       }),
+    );
+  });
+
+  describe('same-day manual journal corrections', () => {
+    const accounts = DEFAULT_ACCOUNTS.map(([code, name, type]) => ({
+      id: `account-${code}`,
+      company: 'Surgicom',
+      code,
+      name,
+      type,
+      active: true,
+    }));
+    const original = {
+      id: 'journal-original',
+      company: 'Surgicom',
+      date: new Date('2026-11-20'),
+      createdAt: new Date('2026-11-20T16:00:00Z'),
+      number: 'JRN-01-11/20/2026',
+      sourceType: 'MANUAL',
+      status: 'POSTED',
+      memo: 'Original receipt',
+      entries: [
+        { code: '1300', debit: '10.00', credit: '0.00', memo: 'Cash sale' },
+        { code: '4000', debit: '0.00', credit: '10.00', memo: null },
+      ].map((row) => ({
+        account: accounts.find(({ code }) => code === row.code),
+        debit: amount(row.debit),
+        credit: amount(row.credit),
+        memo: row.memo,
+        statementLine: null,
+        _count: { cashClassifications: 0 },
+      })),
+    };
+    const request = {
+      memo: 'Corrected receipt',
+      lines: [
+        { code: '1300', debit: '11.01', credit: '0.00', memo: 'Received' },
+        { code: '4000', debit: '0.00', credit: '11.01', memo: 'Sales' },
+      ],
+    };
+    const stored = new Map<string, Record<string, unknown>>();
+
+    beforeEach(() => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-11-21T02:00:00Z'));
+      stored.clear();
+      mockClient.accountingJournal.findFirst.mockResolvedValue(original);
+      mockClient.ledgerAccount.findUnique.mockImplementation(
+        ({ where }: { where: { company_code: { code: string } } }) =>
+          Promise.resolve(
+            accounts.find(
+              (account) => account.code === where.company_code.code,
+            ),
+          ),
+      );
+      mockClient.ledgerAccount.findMany.mockResolvedValue(
+        accounts.filter((account) => ['1300', '4000'].includes(account.code)),
+      );
+      mockClient.accountingJournal.findUnique.mockImplementation(
+        ({ where }: { where: { company_sourceKey: { sourceKey: string } } }) =>
+          Promise.resolve(
+            stored.get(where.company_sourceKey.sourceKey) ?? null,
+          ),
+      );
+      mockClient.importSequence.upsert.mockImplementation(() =>
+        Promise.resolve({ value: stored.size + 2 }),
+      );
+      mockClient.accountingJournal.create.mockImplementation(
+        ({
+          data,
+        }: {
+          data: {
+            sourceKey: string;
+            entries: { create: { accountId: string }[] };
+          };
+        }) => {
+          const journal = {
+            ...data,
+            id: `generated-${stored.size + 1}`,
+            status: 'POSTED',
+            entries: data.entries.create.map((entry) => ({
+              ...entry,
+              account: accounts.find(({ id }) => id === entry.accountId),
+            })),
+          };
+          stored.set(data.sourceKey, journal);
+          return Promise.resolve(journal);
+        },
+      );
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('posts a linked same-day reversal and correction, and only audits each successful request once', async () => {
+      const result = await service.correctJournal(
+        'Surgicom',
+        finance,
+        original.id,
+        request,
+      );
+      expect(result).toMatchObject({
+        reversal: 'JRN-02-11/20/2026',
+        journal: {
+          number: 'JRN-03-11/20/2026',
+          corrects: original.number,
+          memo: request.memo,
+        },
+      });
+      expect(mockClient.accountingJournal.create).toHaveBeenNthCalledWith(
+        1,
+        containing({
+          data: containing({
+            company: original.company,
+            sourceType: 'MANUAL_REVERSAL',
+            sourceId: original.id,
+            date: original.date,
+            entries: {
+              create: [
+                containing({
+                  debit: amount('0'),
+                  credit: amount('10'),
+                  memo: 'Cash sale',
+                }),
+                containing({
+                  debit: amount('10'),
+                  credit: amount('0'),
+                  memo: null,
+                }),
+              ],
+            },
+          }),
+        }),
+      );
+      expect(mockClient.accountingJournal.create).toHaveBeenNthCalledWith(
+        2,
+        containing({
+          data: containing({
+            company: original.company,
+            sourceType: 'MANUAL_CORRECTION',
+            sourceId: original.id,
+            date: original.date,
+            entries: {
+              create: [
+                containing({ debit: amount('11.01') }),
+                containing({ credit: amount('11.01') }),
+              ],
+            },
+          }),
+        }),
+      );
+      expect(mockClient.erpAuditLog.create).toHaveBeenLastCalledWith(
+        containing({
+          data: containing({
+            action: 'UPDATE',
+            entityId: original.id,
+            details: containing({
+              number: original.number,
+              reversal: 'JRN-02-11/20/2026',
+              corrected: 'JRN-03-11/20/2026',
+            }),
+          }),
+        }),
+      );
+      await expect(
+        service.correctJournal('Surgicom', finance, original.id, request),
+      ).resolves.toEqual(result);
+      await expect(
+        service.correctJournal('Surgicom', finance, original.id, {
+          ...request,
+          memo: 'Concurrent edit',
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(mockClient.accountingJournal.create).toHaveBeenCalledTimes(2);
+      expect(mockClient.erpAuditLog.create).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([
+      { sourceType: 'INVOICE' },
+      { sourceType: 'MANUAL_REVERSAL' },
+      { createdAt: new Date('2026-11-20T15:59:59Z') },
+      {
+        entries: [{ ...original.entries[0], statementLine: { id: 'matched' } }],
+      },
+      {
+        entries: [
+          { ...original.entries[0], _count: { cashClassifications: 1 } },
+        ],
+      },
+    ])(
+      'guards generated, older, matched and classified originals (%j)',
+      async (patch) => {
+        mockClient.accountingJournal.findFirst.mockResolvedValue({
+          ...original,
+          ...patch,
+        });
+        await expect(
+          service.correctJournal('Surgicom', finance, original.id, request),
+        ).rejects.toBeInstanceOf(ConflictException);
+        expect(mockClient.accountingJournal.create).not.toHaveBeenCalled();
+      },
+    );
+
+    it('scopes the original lookup and respects Books write access', async () => {
+      mockClient.accountingJournal.findFirst.mockResolvedValue(null);
+      await expect(
+        service.correctJournal('Surgicom', finance, original.id, request),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(mockClient.accountingJournal.findFirst).toHaveBeenCalledWith(
+        containing({ where: { id: original.id, company: 'Surgicom' } }),
+      );
+      await expect(
+        service.correctJournal(
+          'Surgicom',
+          { ...finance, modules: { books: true, erpRoles: ['Auditor'] } },
+          original.id,
+          request,
+        ),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockClient.accountingJournal.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects unchanged entries even when the rows are reordered', async () => {
+      await expect(
+        service.correctJournal('Surgicom', finance, original.id, {
+          memo: original.memo,
+          lines: [
+            { code: '4000', debit: '0', credit: '10' },
+            { code: '1300', debit: '10', credit: '0', memo: 'Cash sale' },
+          ],
+        }),
+      ).rejects.toThrow('Change the journal description or entries');
+      expect(mockClient.accountingJournal.create).not.toHaveBeenCalled();
+    });
+
+    it.each(['MANUAL', 'MANUAL_REVERSAL'])(
+      'keeps %s correction history out of bank reconciliation matches',
+      async (sourceType) => {
+        mockClient.ledgerEntry.findFirst.mockResolvedValue({
+          ...entry,
+          journal: { ...entry.journal, id: original.id, sourceType },
+        });
+        mockClient.accountingJournal.findUnique.mockResolvedValue({
+          id: 'corrected',
+        });
+        await expect(
+          service.matchStatementLine('Surgicom', finance, reconciliation.id, {
+            lineId: line.id,
+            ledgerEntryId: entry.id,
+          }),
+        ).rejects.toThrow('Match the corrected journal entry');
+        expect(mockClient.bankStatementLine.update).not.toHaveBeenCalled();
+      },
     );
   });
   it.each([123, false, {}, [], 'm'.repeat(2001)])(

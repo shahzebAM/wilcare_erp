@@ -264,12 +264,31 @@ describe('Phase 3 Finance service business safeguards', () => {
     },
   );
   it.each([
-    ['  Sales line text  ', 'Sales line text'],
-    [null, 'Saved Final Order item'],
-    ['   ', 'Saved Final Order item'],
+    [
+      '  Sales line text  ',
+      'Sales line text',
+      25,
+      '25.000000',
+      'MANUAL_COST_REFERENCE',
+    ],
+    [null, 'Saved Final Order item', 25, '25.000000', 'MANUAL_COST_REFERENCE'],
+    ['   ', 'Saved Final Order item', 0, '0.000000', 'MANUAL_COST_REFERENCE'],
+    [
+      null,
+      'Saved Final Order item',
+      null,
+      '0.000000',
+      'MISSING_COST_REFERENCE',
+    ],
   ])(
-    'snapshots the text for a new invoice when the catalogue sales description is %j',
-    async (salesDescription, expectedDescription) => {
+    'snapshots catalogue sales description %j as %j with unit cost %j',
+    async (
+      salesDescription,
+      expectedDescription,
+      purchasePrice,
+      unitCost,
+      costSource,
+    ) => {
       db.delivery.findFirst.mockResolvedValue({
         id: 'delivery-1',
         delNumber: 'DEL-001',
@@ -299,7 +318,7 @@ describe('Phase 3 Finance service business safeguards', () => {
         {
           id: 1,
           salesDescription,
-          purchasePrice: 25,
+          purchasePrice,
           landedCostReference: null,
         },
       ]);
@@ -318,7 +337,8 @@ describe('Phase 3 Finance service business safeguards', () => {
             subtotal: '100.00',
             taxAmount: '12.00',
             total: '112.00',
-            unitCost: '25.000000',
+            unitCost,
+            costSource,
           },
         ],
       });

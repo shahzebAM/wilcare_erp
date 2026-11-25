@@ -33,6 +33,7 @@ import {
   hasAccess,
   initializeAccounts,
   journalEntryMemo,
+  journalLineSignatures,
   money,
   nextNumber,
   postJournal,
@@ -80,9 +81,41 @@ const journalInclude = {
     include: {
       account: true,
       statementLine: { select: { id: true, reconciliationId: true } },
+      _count: { select: { cashClassifications: true } },
     },
   },
 } as const;
+const reversalSource = 'MANUAL_REVERSAL';
+const correctionSource = 'MANUAL_CORRECTION';
+type BookJournal = Prisma.AccountingJournalGetPayload<{
+  include: typeof journalInclude;
+}>;
+const correctionKey = (journalId: string) => `${correctionSource}:${journalId}`;
+const manualJournalSource = (sourceType: string) =>
+  ['MANUAL', correctionSource].includes(sourceType);
+
+function journalCanCorrect(journal: BookJournal, postingDay: string) {
+  return (
+    journal.status === 'POSTED' &&
+    manualJournalSource(journal.sourceType) &&
+    v.manilaDay(journal.createdAt) === postingDay &&
+    !journal.entries.some(
+      (entry) =>
+        entry.statementLine ||
+        entry._count.cashClassifications ||
+        !entry.account.active,
+    )
+  );
+}
+
+function manualJournalLines(value: unknown) {
+  return v.rows(value).map((line) => ({
+    code: v.text(line.code, 'Account code', true, 30)!,
+    debit: money(line.debit, 'Debit').toFixed(2),
+    credit: money(line.credit, 'Credit').toFixed(2),
+    memo: journalEntryMemo(line.memo),
+  }));
+}
 const reconciliationInclude = {
   account: true,
   lines: {
@@ -391,6 +424,39 @@ export class BooksService implements OnModuleDestroy {
         const mappingSources = new Set(
           accountSources.map((row) => row.sourceId),
         );
+        const postingDay = v.manilaDay(new Date());
+        const correctionIds = journals
+          .filter((journal) =>
+            [reversalSource, correctionSource].includes(journal.sourceType),
+          )
+          .map((journal) => journal.sourceId);
+        const correctionKeys = journals
+          .filter((journal) => manualJournalSource(journal.sourceType))
+          .map((journal) => correctionKey(journal.id));
+        const links =
+          correctionIds.length || correctionKeys.length
+            ? await tx.accountingJournal.findMany({
+                where: {
+                  company,
+                  OR: [
+                    { id: { in: correctionIds } },
+                    { sourceKey: { in: correctionKeys } },
+                  ],
+                },
+                select: {
+                  id: true,
+                  number: true,
+                  sourceType: true,
+                  sourceId: true,
+                },
+              })
+            : [];
+        const references = new Map(links.map(({ id, number }) => [id, number]));
+        const replacements = new Map(
+          [...journals, ...links]
+            .filter((journal) => journal.sourceType === correctionSource)
+            .map(({ sourceId, number }) => [sourceId, number]),
+        );
         return {
           accounts: accounts.map(({ _count, children, ...account }) => ({
             ...account,
@@ -399,7 +465,23 @@ export class BooksService implements OnModuleDestroy {
               mappingSources.has(account.id),
             ),
           })),
-          journals,
+          journals: journals.map((journal) => {
+            const correctedBy = replacements.get(journal.id);
+            const original = references.get(journal.sourceId);
+            return {
+              ...journal,
+              ...(journalCanCorrect(journal, postingDay) && !correctedBy
+                ? { canCorrect: true }
+                : {}),
+              ...(correctedBy ? { correctedBy } : {}),
+              ...(original && journal.sourceType === correctionSource
+                ? { corrects: original }
+                : {}),
+              ...(original && journal.sourceType === reversalSource
+                ? { reverses: original }
+                : {}),
+            };
+          }),
           mappings,
           reconciliations,
           mappingSources: {
@@ -493,8 +575,25 @@ export class BooksService implements OnModuleDestroy {
       take: limit + 1,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
+    const page = entries.slice(0, limit);
+    const correctionKeys = page
+      .filter((entry) => manualJournalSource(entry.journal.sourceType))
+      .map((entry) => correctionKey(entry.journal.id));
+    const superseded = correctionKeys.length
+      ? await this.prisma.accountingJournal.findMany({
+          where: { company, sourceKey: { in: correctionKeys } },
+          select: { sourceId: true },
+        })
+      : [];
+    const supersededIds = new Set(
+      superseded.map((journal) => journal.sourceId),
+    );
     return {
-      entries: entries.slice(0, limit),
+      entries: page.filter(
+        (entry) =>
+          entry.journal.sourceType !== reversalSource &&
+          !supersededIds.has(entry.journal.id),
+      ),
       nextCursor: entries.length > limit ? entries[limit - 1].id : null,
     };
   }
@@ -752,12 +851,7 @@ export class BooksService implements OnModuleDestroy {
       150,
     )!;
     const memo = v.text(input.memo, 'Journal description', true, 2000)!;
-    const lines = v.rows(input.lines).map((line) => ({
-      code: v.text(line.code, 'Account code', true, 30)!,
-      debit: money(line.debit, 'Debit').toFixed(2),
-      credit: money(line.credit, 'Credit').toFixed(2),
-      memo: journalEntryMemo(line.memo),
-    }));
+    const lines = manualJournalLines(input.lines);
     return this.transaction(company, actor, (tx) =>
       postJournal(tx, company, actor, {
         sourceKey: `MANUAL:${submissionKey}`,
@@ -768,6 +862,92 @@ export class BooksService implements OnModuleDestroy {
         lines,
       }),
     );
+  }
+
+  async correctJournal(
+    company: string,
+    actor: Actor,
+    id: string,
+    body: unknown,
+  ) {
+    const journalId = v.text(id, 'Journal ID', true, 100)!;
+    const input = v.object(body);
+    const memo = v.text(input.memo, 'Journal description', true, 2000)!;
+    const lines = manualJournalLines(input.lines);
+
+    return this.transaction(company, actor, async (tx) => {
+      const journal = await tx.accountingJournal.findFirst({
+        where: { id: journalId, company },
+        include: journalInclude,
+      });
+      if (!journal)
+        throw new NotFoundException('Journal not found in this workspace.');
+      if (!journalCanCorrect(journal, v.manilaDay(new Date())))
+        throw new ConflictException(
+          'Edit a manual journal on its Manila posting day before its entries are matched, classified, or their accounts archived.',
+        );
+      const original = journal.entries.map((entry) => ({
+        code: entry.account.code,
+        debit: entry.debit.toFixed(2),
+        credit: entry.credit.toFixed(2),
+        memo: entry.memo,
+      }));
+      if (
+        memo === journal.memo &&
+        journalLineSignatures(lines) === journalLineSignatures(original)
+      )
+        throw new BadRequestException(
+          'Change the journal description or entries before posting a correction.',
+        );
+
+      // Both source keys are unique per original. Serializable retries plus the
+      // existing posting checks make identical requests safe to replay.
+      const sourceKey = correctionKey(journal.id);
+      const existing = await tx.accountingJournal.findUnique({
+        where: { company_sourceKey: { company, sourceKey } },
+        select: { id: true },
+      });
+      const reversal = await postJournal(tx, company, actor, {
+        sourceKey: `${reversalSource}:${journal.id}`,
+        sourceType: reversalSource,
+        sourceId: journal.id,
+        date: journal.date,
+        memo: `Reversal of ${journal.number}`,
+        lines: original.map((entry) => ({
+          ...entry,
+          debit: entry.credit,
+          credit: entry.debit,
+        })),
+      });
+      const corrected = await postJournal(tx, company, actor, {
+        sourceKey,
+        sourceType: correctionSource,
+        sourceId: journal.id,
+        date: journal.date,
+        memo,
+        lines,
+      });
+      if (!existing)
+        await audit(
+          tx,
+          company,
+          actor,
+          'UPDATE',
+          'AccountingJournal',
+          journal.id,
+          {
+            number: journal.number,
+            reversal: reversal.number,
+            corrected: corrected.number,
+            previousDescription: journal.memo,
+            description: corrected.memo,
+          },
+        );
+      return {
+        reversal: reversal.number,
+        journal: { ...corrected, corrects: journal.number },
+      };
+    });
   }
 
   async setMapping(company: string, actor: Actor, body: unknown) {
@@ -1026,6 +1206,22 @@ export class BooksService implements OnModuleDestroy {
       if (entry.statementLine)
         throw new ConflictException(
           'This ledger entry is already matched to another statement line.',
+        );
+      if (
+        entry.journal.sourceType === reversalSource ||
+        (manualJournalSource(entry.journal.sourceType) &&
+          (await tx.accountingJournal.findUnique({
+            where: {
+              company_sourceKey: {
+                company,
+                sourceKey: correctionKey(entry.journal.id),
+              },
+            },
+            select: { id: true },
+          })))
+      )
+        throw new ConflictException(
+          'Match the corrected journal entry instead of the original or reversal.',
         );
       const matched = await tx.bankStatementLine.update({
         where: { id: line.id },

@@ -184,7 +184,7 @@ model Product {
   sku           String
   qrCodeUrl     String?   @db.Text
   category      String
-  purchasePrice Float
+  purchasePrice Float?
   landedCostReference Decimal? @db.Decimal(18, 6)
   sellingPrice  Float
   minQuantity   Int       @default(10)

@@ -135,6 +135,16 @@ export class BooksController {
     return this.books.createJournal(company, request.user, body);
   }
 
+  @Patch('books/journals/:id')
+  correctJournal(
+    @Headers('x-company') company: string,
+    @Req() request: Phase3Request,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.books.correctJournal(company, request.user, id, body);
+  }
+
   @Post('books/mappings')
   mapping(
     @Headers('x-company') company: string,
