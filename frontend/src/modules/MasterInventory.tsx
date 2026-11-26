@@ -13,7 +13,7 @@ interface Product {
   name: string; 
   sku: string; 
   category: string; 
-  purchasePrice: number | string; 
+  purchasePrice: number | string | null;
   landedCostReference?: number | string | null;
   sellingPrice: number | string; 
   categoryPrices?: Record<string, number | string>; 
@@ -390,6 +390,9 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
 
   const handleProductSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const submitter = (e.nativeEvent as SubmitEvent).submitter;
+    const choosePostingAccounts = productModal.editingId === null && canViewPostingAccounts && canEditPostingAccounts &&
+      submitter instanceof HTMLButtonElement && submitter.name === 'choosePostingAccounts';
     const customFields = (productForm.customFields as ItemCustomField[]).filter(({ name, value }) => name.trim() || value.trim());
     const customNames = new Set(customFields.map(({ name }) => name.trim()));
     if (customNames.has('') || customNames.size !== customFields.length) {
@@ -403,7 +406,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
       sku: productForm.sku,
       cmdn: productForm.cmdn || null, // <--- ADD THIS LINE
       category: productForm.category || 'General',
-      purchasePrice: parseFloat(String(productForm.purchasePrice)) || 0,
+      purchasePrice: productForm.purchasePrice === '' || productForm.purchasePrice == null ? null : Number(productForm.purchasePrice),
       sellingPrice: parseFloat(String(productForm.sellingPrice)) || 0,
       minQuantity: productForm.minQuantity === '' ? 10 : Number(productForm.minQuantity ?? 10),
       reorderLevel: productForm.reorderLevel === '' ? 20 : Number(productForm.reorderLevel ?? 20),
@@ -493,8 +496,13 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
         }
         
         showToast("Product and pricing successfully saved.", "success");
-        setProductModal({ isOpen: false, editingId: null });
-        setProductForm(initialProductForm);
+        if (choosePostingAccounts && Number.isSafeInteger(resData.id) && resData.id > 0) {
+          setProducts((previous) => previous.map((item) => item.id === tempId ? { ...item, ...resData, categoryPrices: sanitizedPricesToSave } : item));
+          setProductModal({ isOpen: true, editingId: finalProductId });
+        } else {
+          setProductModal({ isOpen: false, editingId: null });
+          setProductForm(initialProductForm);
+        }
         
         setTimeout(async () => {
             await fetchAllData(); 
@@ -978,7 +986,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
               </ItemField>
               <div className="item-editor-fields">
                 <ItemField label="Cost price (₱)">
-                  <input required type="number" step="0.01" value={productForm.purchasePrice ?? ''} onChange={(e) => update('purchasePrice', e.target.value)} />
+                  <input type="number" step="0.01" value={productForm.purchasePrice ?? ''} onChange={(e) => update('purchasePrice', e.target.value)} />
                 </ItemField>
                 <ItemField label="Preferred vendor">
                   <select value={vendorId} disabled={!suppliers || suppliers.error} onChange={(e) => update('preferredSupplierId', e.target.value)}>
@@ -988,7 +996,11 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                   </select>
                 </ItemField>
               </div>
-              {posting.cogsAccount}
+              {posting.cogsAccount ?? (canViewPostingAccounts && productModal.editingId === null && (
+                <ItemField label="Cost of goods sold account">
+                  <select disabled defaultValue="default"><option value="default">Company default</option></select>
+                </ItemField>
+              ))}
             </section>
             <section className="item-editor-card" aria-labelledby="item-sales-title">
               <h3 id="item-sales-title">Sales information</h3>
@@ -1077,6 +1089,13 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                 </div>
               </details>
             )}
+            {canFinance && (
+              <dl className="item-editor-cost">
+                <dt>Average cost</dt>
+                <dd><strong>Unavailable</strong></dd>
+                <dd>Requires a verified opening inventory value and item-linked warehouse bill costs.</dd>
+              </dl>
+            )}
           </section>
 
           <section className="item-editor-card" aria-labelledby="item-additional-title">
@@ -1101,6 +1120,9 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
             <button type="button" className="item-editor-secondary" disabled={isProcessing} onClick={close}>Cancel</button>
             {posting.save}
             <button type="submit" className="item-editor-primary" disabled={isProcessing}>{isProcessing ? 'Saving…' : 'Save item'}</button>
+            {productModal.editingId === null && canViewPostingAccounts && canEditPostingAccounts && (
+              <button type="submit" name="choosePostingAccounts" className="item-editor-secondary" disabled={isProcessing}>Save and choose posting accounts</button>
+            )}
           </div>
         </footer>
       </form>
@@ -1323,7 +1345,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                                 </div>
                                 <div className="inline-flex items-center gap-1.5 font-mono text-xs font-black text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-md border border-emerald-200 shadow-sm">
                                   <span className="text-[9px] uppercase tracking-widest text-emerald-600/70">COST</span>
-                                  ₱{Number(p.purchasePrice).toFixed(2)}
+                                  {p.purchasePrice == null ? '—' : `₱${Number(p.purchasePrice).toFixed(2)}`}
                                 </div>
                                 {canFinance && <button type="button" className="mt-2 block text-left text-[10px] font-semibold text-cyan-700 hover:underline" onClick={() => setCostHistoryProduct(p)}>{p.landedCostReference == null ? 'View landed cost history' : `Landed reference: ₱${Number(p.landedCostReference).toFixed(2)}`}</button>}
                               </td>

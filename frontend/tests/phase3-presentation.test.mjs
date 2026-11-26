@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -25,6 +26,7 @@ function load(name, dependencies) {
     URL,
     AbortSignal,
     console,
+    crypto: webcrypto,
   });
   return exports;
 }
@@ -183,4 +185,51 @@ test('read-only Books access displays the product accounts without a save action
   assert.doesNotMatch(html, /Save posting accounts/);
   ui.submit();
   assert.equal(ui.writes.length, 0);
+});
+
+function financePresentation({ canWrite, tab = 'documents', invoice }) {
+  const customer = { id: 'customer-1', name: 'Test Clinic' };
+  const documents = [
+    { id: 'invoice-1', partyId: customer.id, number: 'INV-001', direction: 'AR', kind: 'INVOICE', status: 'POSTED', outstanding: '250.00' },
+    { id: 'paid-invoice', partyId: customer.id, number: 'INV-002', direction: 'AR', kind: 'INVOICE', status: 'POSTED', outstanding: '0.00' },
+    { id: 'other-invoice', partyId: 'customer-2', number: 'INV-003', direction: 'AR', kind: 'INVOICE', status: 'POSTED', outstanding: '110.00' },
+  ];
+  const defaults = [tab, 'AR', invoice];
+  const react = {
+    useState(initial) {
+      return [defaults.length ? defaults.shift() : initial, () => {}];
+    },
+    useRef: (current) => ({ current }),
+  };
+  const api = load('api.ts', { react, '../../lib/apiSession': {} });
+  const shared = load('shared.tsx', { react, './api': api });
+  const FinanceWorkspace = load('FinanceWorkspace.tsx', {
+    react,
+    './shared': shared,
+    './api': {
+      ...api,
+      usePhase3Data: (_api, _company, path) => ({
+        data: path === '/finance/overview'
+          ? { customers: [customer], suppliers: [], documents, payments: [], paymentRequests: [], deliveries: [] }
+          : { documents, aging: {}, totalOutstanding: '360.00' },
+        loading: false,
+      }),
+    },
+    '../../lib/phase3Access': { hasPhase3Access: (_user, _company, scope, write) => scope === 'finance' && (!write || canWrite) },
+  }).default;
+  return renderToStaticMarkup(createElement(FinanceWorkspace, { api: 'http://test', company: 'Test' }));
+}
+
+test('finance users who can post can open Receive payment from the Finance tabs', () => {
+  assert.match(financePresentation({ canWrite: true }), />Receive payment<\/button>/);
+  assert.doesNotMatch(financePresentation({ canWrite: false }), />Receive payment<\/button>/);
+});
+
+test('receiving payment from an invoice preselects the customer and shows only eligible allocations', () => {
+  const html = financePresentation({ canWrite: true, tab: 'receive-payment', invoice: { id: 'invoice-1', partyId: 'customer-1' } });
+  assert.match(html, /<details open=""/);
+  assert.match(html, /<option value="customer-1" selected="">Test Clinic<\/option>/);
+  assert.match(html, /Allocate to INV-001/);
+  assert.doesNotMatch(html, /Allocate to INV-002|Allocate to INV-003/);
+  assert.match(html, /Post received payment/);
 });

@@ -531,6 +531,7 @@ function PaymentForm({
   run,
   busy,
   requests,
+  invoice,
 }: {
   direction: string;
   parties: Party[];
@@ -538,18 +539,21 @@ function PaymentForm({
   run: Run;
   busy: boolean;
   requests: JsonRow[];
+  invoice?: Pick<FinanceDocument, "id" | "partyId">;
 }) {
-  const [partyId, setPartyId] = useState("");
+  const [partyId, setPartyId] = useState(invoice?.partyId || "");
   const [amounts, setAmounts] = useState<Record<string, string>>({});
   const [kind, setKind] = useState("payment");
   const token = useRef(crypto.randomUUID());
   const eligible = documents.filter(
     (record) =>
       record.partyId === partyId &&
+      record.direction === direction &&
       record.status === "POSTED" &&
       Number(record.outstanding) > 0 &&
-      ["INVOICE", "BILL"].includes(record.kind),
+      record.kind === (direction === "AR" ? "INVOICE" : "BILL"),
   );
+  if (invoice) eligible.sort((a, b) => Number(b.id === invoice.id) - Number(a.id === invoice.id));
   const total = eligible.reduce(
     (sum, record) => sum + (Number(amounts[record.id]) || 0),
     0,
@@ -562,11 +566,12 @@ function PaymentForm({
     <Form
       title={
         direction === "AR"
-          ? "Allocate customer payment"
+          ? "Customer and invoice allocation"
           : "Allocate supplier payment / request approval"
       }
       disabled={busy}
-      button={kind === "request" ? "Submit payment request" : "Record payment"}
+      initiallyOpen={direction === "AR"}
+      button={kind === "request" ? "Submit payment request" : direction === "AR" ? "Post received payment" : "Record payment"}
       onSubmit={async (form) => {
         const payload =
           kind === "request"
@@ -595,7 +600,7 @@ function PaymentForm({
             payload,
             kind === "request"
               ? "Payment request submitted for approval."
-              : "Payment posted with allocations.",
+              : direction === "AR" ? "Customer payment received and posted." : "Payment posted with allocations.",
           )
         ) {
           token.current = crypto.randomUUID();
@@ -660,7 +665,7 @@ function PaymentForm({
         </div>
       ) : (
         <p className="text-sm text-slate-500">
-          Select a party with posted outstanding invoices or bills.
+          {direction === "AR" ? "Select a customer with an outstanding posted invoice." : "Select a supplier with an outstanding posted bill."}
         </p>
       )}
       <p className="font-semibold">Allocated total: {money(total)}</p>
@@ -751,16 +756,21 @@ export default function FinanceWorkspace({
   const [requestedTab, setTab] = useState(finance ? "documents" : "landed");
   const tab = !finance
     ? "landed"
-    : requestedTab === "landed" && !landed
+    : (requestedTab === "landed" && !landed) || (requestedTab === "receive-payment" && !write)
       ? "documents"
       : requestedTab;
   const [direction, setDirection] = useState("AR");
+  const [receiptInvoice, setReceiptInvoice] = useState<Pick<FinanceDocument, "id" | "partyId">>();
+  const startReceipt = (invoice?: Pick<FinanceDocument, "id" | "partyId">) => {
+    setReceiptInvoice(invoice);
+    setTab("receive-payment");
+  };
   const memoSubmission = useRef<{ signature: string; key: string } | null>(null);
   const state = usePhase3Data<Overview>(api, company, "/finance/overview");
   const balances = usePhase3Data<Balances>(
     api,
     company,
-    `/balances?direction=${direction}`,
+    `/balances?direction=${tab === "receive-payment" ? "AR" : direction}`,
     finance,
   );
   const run: Run = async (endpoint, body, message) => {
@@ -794,6 +804,7 @@ export default function FinanceWorkspace({
         {[
           [landed, "landed", "Landed costs"],
           [finance, "documents", "Invoices & bills"],
+          [write, "receive-payment", "Receive payment"],
           [finance, "balances", "Payments & aging"],
         ]
           .filter(([allowed]) => allowed)
@@ -802,7 +813,11 @@ export default function FinanceWorkspace({
               key={String(id)}
               className={tab === id ? primary : secondary}
               aria-pressed={tab === id}
-              onClick={() => setTab(String(id))}
+              onClick={() => {
+                if (id === "receive-payment") {
+                  if (tab !== id) startReceipt();
+                } else setTab(String(id));
+              }}
             >
               {title}
             </button>
@@ -1062,11 +1077,25 @@ export default function FinanceWorkspace({
           </Panel>
         </>
       )}
+      {data && tab === "receive-payment" && write && (
+        <Panel title="Receive customer payment">
+          <PaymentForm
+            key={receiptInvoice?.id || "new-receipt"}
+            direction="AR"
+            parties={data.customers}
+            documents={balances.data?.documents || []}
+            run={run}
+            busy={state.busy || balances.loading}
+            requests={[]}
+            invoice={receiptInvoice}
+          />
+        </Panel>
+      )}
       {data && tab === "balances" && finance && (
         <>
           <Panel
             title="Receivables, payables & aging"
-            actions={
+            actions={<div className="flex flex-wrap items-center gap-2">
               <select
                 aria-label="Balance direction"
                 value={direction}
@@ -1078,7 +1107,12 @@ export default function FinanceWorkspace({
                   <option value="AP">Supplier payables</option>
                 )}
               </select>
-            }
+              {write && direction === "AR" && (
+                <button type="button" className={primary} onClick={() => startReceipt()}>
+                  Receive payment
+                </button>
+              )}
+            </div>}
           >
             <div className="phase3-balance-total">
               <small>
@@ -1118,14 +1152,20 @@ export default function FinanceWorkspace({
                 }))}
                 columns={["number", "party", "due", "balance"]}
                 searchLabel="Search outstanding documents"
+                actions={write && direction === "AR" ? (row) => (
+                  row.direction === "AR" && Number(row.outstanding) > 0 ? (
+                    <button type="button" className={secondary} onClick={() => startReceipt({ id: String(row.id), partyId: String(row.partyId) })}>
+                      Receive payment
+                    </button>
+                  ) : null
+                ) : undefined}
               />
             </div>
-            {write && (
+            {write && direction === "AP" && (
               <div className="mt-5">
                 <PaymentForm
-                  key={direction}
-                  direction={direction}
-                  parties={direction === "AR" ? data.customers : suppliers}
+                  direction="AP"
+                  parties={suppliers}
                   documents={balances.data?.documents || []}
                   run={run}
                   busy={state.busy}

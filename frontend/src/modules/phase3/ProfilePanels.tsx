@@ -150,7 +150,7 @@ export function ProductCostHistory({
     id: number;
     sku: string;
     name: string;
-    purchasePrice: number | string;
+    purchasePrice: number | string | null;
     landedCostReference?: number | string | null;
   };
   onClose: () => void;
@@ -194,7 +194,7 @@ export function ProductCostHistory({
         <div className="my-4 grid gap-4 sm:grid-cols-2">
           <div className="rounded-lg bg-emerald-50 p-4">
             <p className="text-xs text-slate-600">Manual cost price</p>
-            <strong>{money(product.purchasePrice)}</strong>
+            <strong>{product.purchasePrice == null ? '—' : money(product.purchasePrice)}</strong>
           </div>
           <div className="rounded-lg bg-cyan-50 p-4">
             <p className="text-xs text-slate-600">

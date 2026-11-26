@@ -42,19 +42,21 @@ export function Form({
   onSubmit,
   disabled,
   button = 'Save',
+  initiallyOpen = false,
 }: {
   title: string;
   children: ReactNode;
   onSubmit: (form: HTMLFormElement) => Promise<unknown>;
   disabled: boolean;
   button?: string;
+  initiallyOpen?: boolean;
 }) {
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     void onSubmit(event.currentTarget);
   };
   return (
-    <details className="phase3-form rounded-xl border border-slate-200 bg-slate-50 p-4">
+    <details open={initiallyOpen} className="phase3-form rounded-xl border border-slate-200 bg-slate-50 p-4">
       <summary className="cursor-pointer font-semibold text-slate-800">
         {title}
       </summary>

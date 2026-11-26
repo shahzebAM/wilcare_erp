@@ -157,7 +157,13 @@ type Journal = {
   date: string;
   memo: string;
   entries: Entry[];
+  canCorrect?: boolean;
+  corrects?: string;
+  correctedBy?: string;
+  reverses?: string;
 };
+type JournalLine = { code: string; debit: string; credit: string; memo: string; accountQuery?: string };
+type JournalCorrection = { reversal: string; journal: Journal };
 type BankEntry = Entry & { journal: string; memo: string; date: string };
 type StatementLine = {
   id: string;
@@ -202,10 +208,19 @@ const ledgerSections = {
   balance: "Trial balance",
 };
 const defaultLedgerOrder = Object.keys(ledgerSections);
-const initialJournalLines = [
+const initialJournalLines: JournalLine[] = [
   { code: "1000", debit: "", credit: "", memo: "" },
   { code: "3000", debit: "", credit: "", memo: "" },
 ];
+
+function creditToBalance(line: JournalLine, totals: ReturnType<typeof journalTotals>) {
+  if (!totals || Number(line.debit) !== 0) return null;
+  const value = journalTotals([
+    { debit: totals.debit, credit: totals.credit },
+    { debit: line.credit, credit: "" },
+  ])?.difference;
+  return value && /^\d{1,16}\.\d{2}$/.test(value) && value !== "0.00" ? value : null;
+}
 
 function savedLedgerOrder(storageKey: string): string[] {
   try {
@@ -436,7 +451,20 @@ export default function BooksWorkspace({
   );
   const [loadingBank, setLoadingBank] = useState("");
   const [bankError, setBankError] = useState("");
-  const [lines, setLines] = useState(initialJournalLines);
+  const [postingLines, setPostingLines] = useState(initialJournalLines);
+  const [postingDate, setPostingDate] = useState(today);
+  const [postingMemo, setPostingMemo] = useState("");
+  const [journalEdit, setJournalEdit] = useState<{ journal: Journal; memo: string; lines: JournalLine[] } | null>(null);
+  const [journalEditNotice, setJournalEditNotice] = useState("");
+  const journalForm = useRef<HTMLDivElement>(null);
+  const lines = journalEdit?.lines ?? postingLines;
+  const setLines = (update: (previous: JournalLine[]) => JournalLine[]) => {
+    if (journalEdit) {
+      setJournalEdit((previous) => previous && { ...previous, lines: update(previous.lines) });
+    } else {
+      setPostingLines(update);
+    }
+  };
   const journalSubmission = useRef<{ signature: string; key: string } | null>(null);
   const [latestJournal, setLatestJournal] = useState<Journal | null>(null);
   const [journalOutputError, setJournalOutputError] = useState<{ id: string; message: string } | null>(null);
@@ -452,6 +480,25 @@ export default function BooksWorkspace({
   const activeAccounts = chartAccounts.filter((account) => account.active !== false);
   const archivedAccounts = chartAccounts.filter((account) => account.active === false);
   const totals = journalTotals(lines);
+  const editJournal = (journal: Journal) => {
+    setJournalEditNotice("");
+    setJournalEdit({
+      journal,
+      memo: journal.memo,
+      lines: journal.entries.map((entry) => ({
+        code: entry.account?.code ?? "",
+        debit: Number(entry.debit) > 0 ? entry.debit : "",
+        credit: Number(entry.credit) > 0 ? entry.credit : "",
+        memo: entry.memo ?? "",
+      })),
+    });
+    const editor = journalForm.current?.querySelector("details");
+    if (editor) {
+      editor.open = true;
+      editor.scrollIntoView({ block: "nearest" });
+      editor.querySelector("summary")?.focus({ preventScroll: true });
+    }
+  };
   const moveSection = (index: number, direction: -1 | 1) => {
     const position = index + direction;
     if (position < 0 || position >= ledgerOrder.length) return;
@@ -464,16 +511,21 @@ export default function BooksWorkspace({
       // The layout remains available for the current visit.
     }
   };
-  const journals = data?.journals ?? [];
+  const journals = (data?.journals ?? []).map((journal) =>
+    latestJournal?.corrects === journal.number
+      ? { ...journal, canCorrect: false, correctedBy: latestJournal.number }
+      : journal,
+  );
   const displayedJournals = latestJournal && !journals.some(({ id }) => id === latestJournal.id)
     ? [latestJournal, ...journals]
     : journals;
-  const entries = (data?.journals || []).flatMap((journal) =>
+  const entries = journals.flatMap((journal) =>
     journal.entries.map((entry) => ({
       ...entry,
       journal: journal.number,
       memo: entry.memo ?? journal.memo,
       date: journal.date,
+      correctionHistory: Boolean(journal.correctedBy || journal.reverses),
     })),
   );
   return (
@@ -664,28 +716,44 @@ export default function BooksWorkspace({
             />
           </Panel>,
           <Panel key="journals" title={ledgerSections.journals}>
+            <Notice notice={journalEditNotice} />
             {canWrite && (
+              <div ref={journalForm}>
               <Form
-                title="Post manual journal"
+                title={journalEdit ? `Edit ${journalEdit.journal.number}` : "Post manual journal"}
                 disabled={state.busy}
-                button="Post balanced journal"
+                button={journalEdit ? "Post correction" : "Post balanced journal"}
                 onSubmit={async (form) => {
                   const details = {
-                    date: formValue(form, "date"),
                     memo: formValue(form, "memo"),
-                    lines: lines.map((line) => ({
-                      ...line,
-                      debit: line.debit || "0",
-                      credit: line.credit || "0",
+                    lines: lines.map(({ code, debit, credit, memo }) => ({
+                      code, memo,
+                      debit: debit || "0",
+                      credit: credit || "0",
                     })),
                   };
-                  const signature = JSON.stringify(details);
+                  if (journalEdit) {
+                    await state.run<JournalCorrection>(
+                      `/books/journals/${encodeURIComponent(journalEdit.journal.id)}`,
+                      details,
+                      "",
+                      "PATCH",
+                      (result) => {
+                        setLatestJournal(result.journal);
+                        setJournalEditNotice(`${journalEdit.journal.number} was corrected. Reversal ${result.reversal}. Replacement ${result.journal.number}.`);
+                        setJournalEdit(null);
+                      },
+                    );
+                    return;
+                  }
+                  const posting = { ...details, date: formValue(form, "date") };
+                  const signature = JSON.stringify(posting);
                   if (journalSubmission.current?.signature !== signature) {
                     journalSubmission.current = { signature, key: crypto.randomUUID() };
                   }
                   const ok = await state.run<Journal>(
                     "/books/journals",
-                    { ...details, submissionKey: journalSubmission.current.key },
+                    { ...posting, submissionKey: journalSubmission.current.key },
                     "Balanced journal posted.",
                     "POST",
                     setLatestJournal,
@@ -693,28 +761,45 @@ export default function BooksWorkspace({
                   if (ok) {
                     journalSubmission.current = null;
                     form.reset();
-                    setLines(initialJournalLines);
+                    setPostingDate(today());
+                    setPostingMemo("");
+                    setPostingLines(initialJournalLines);
                   }
                 }}
               >
                 <div className="grid gap-4 md:grid-cols-3">
-                  <Field label="Journal date">
+                  {journalEdit ? (
+                    <div className="text-sm text-slate-600">
+                      <p className="font-medium">Journal date</p>
+                      <p className="mt-2">{date(journalEdit.journal.date)}</p>
+                    </div>
+                  ) : <Field label="Journal date">
                     <input
                       required
                       name="date"
                       type="date"
-                      defaultValue={today()}
+                      value={postingDate}
+                      onChange={(event) => setPostingDate(event.target.value)}
                       className={input}
                     />
-                  </Field>
+                  </Field>}
                   <Field label="Journal description">
-                    <input required name="memo" maxLength={2000} className={input} />
+                    <input required name="memo" maxLength={2000} className={input}
+                      value={journalEdit?.memo ?? postingMemo}
+                      onChange={(event) => {
+                        const memo = event.target.value;
+                        if (journalEdit) setJournalEdit((previous) => previous && { ...previous, memo });
+                        else setPostingMemo(memo);
+                      }} />
                   </Field>
                   <div className="text-sm text-slate-600">
                     <p className="font-medium">Journal reference</p>
-                    <p className="mt-2">Assigned when posted (JRN-01-MM/DD/YYYY)</p>
+                    <p className="mt-2">{journalEdit?.journal.number ?? "Assigned when posted (JRN-01-MM/DD/YYYY)"}</p>
                   </div>
                 </div>
+                {journalEdit && <p className="rounded-lg border border-slate-200 bg-white p-3 text-sm text-slate-700">
+                  Posting this correction records a reversal and a replacement on the original journal date. The original journal and all three references remain in the ledger and audit history.
+                </p>}
                 <p className="text-xs text-slate-600">
                   Enter a memo for each entry. The journal description is used when a line memo is blank.
                 </p>
@@ -731,25 +816,43 @@ export default function BooksWorkspace({
                       </tr>
                     </thead>
                     <tbody>
-                      {lines.map((line, index) => (
+                      {lines.map((line, index) => {
+                        const query = line.accountQuery?.trim().toLowerCase() ?? "";
+                        const balanceCredit = creditToBalance(line, totals);
+                        return (
                         <tr key={index}>
                           <th scope="row" className="px-2 text-slate-500">{index + 1}</th>
-                          <td className="w-[32%] min-w-[220px]">
+                          <td className="w-[32%] min-w-[220px] space-y-1">
+                            <input
+                              type="search"
+                              aria-label={`Search accounts · line ${index + 1}`}
+                              placeholder="Search by account code or name"
+                              className={input}
+                              value={line.accountQuery ?? ""}
+                              onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }}
+                              onChange={(event) => {
+                                const accountQuery = event.target.value;
+                                setLines((previous) => previous.map((row, position) => position === index ? { ...row, accountQuery } : row));
+                              }}
+                            />
                             <select
                               required
                               aria-label={`Account · line ${index + 1}`}
                               className={input}
                               value={activeAccounts.some((account) => account.code === line.code) ? line.code : ""}
-                              onChange={(event) =>
+                              onChange={(event) => {
+                                const code = event.target.value;
                                 setLines((previous) =>
                                   previous.map((row, position) =>
-                                    position === index ? { ...row, code: event.target.value } : row,
+                                    position === index ? { ...row, code, accountQuery: "" } : row,
                                   ),
-                                )
-                              }
+                                );
+                              }}
                             >
                               <option value="">Select account</option>
-                              {activeAccounts.map((account) => (
+                              {activeAccounts.filter((account) =>
+                                account.code === line.code || `${account.code} ${account.accountPath}`.toLowerCase().includes(query),
+                              ).map((account) => (
                                 <option key={account.id} value={account.code}>
                                   {account.code} · {account.accountPath}
                                 </option>
@@ -792,6 +895,19 @@ export default function BooksWorkspace({
                             />
                           </td>
                           <td>
+                            <div className="flex flex-col gap-1">
+                            <button
+                              type="button"
+                              aria-label={`${line.credit ? "Recalculate credit" : "Balance credit"} · line ${index + 1}`}
+                              className={secondary}
+                              disabled={balanceCredit === null}
+                              onClick={() => {
+                                if (balanceCredit !== null)
+                                  setLines((previous) => previous.map((row, position) => position === index ? { ...row, credit: balanceCredit } : row));
+                              }}
+                            >
+                              {line.credit ? "Recalculate credit" : "Balance credit"}
+                            </button>
                             <button
                               type="button"
                               aria-label={`Remove line ${index + 1}`}
@@ -801,9 +917,10 @@ export default function BooksWorkspace({
                             >
                               Remove
                             </button>
+                            </div>
                           </td>
                         </tr>
-                      ))}
+                      ); })}
                     </tbody>
                     <tfoot className="sticky bottom-0 bg-slate-100 font-semibold">
                       <tr>
@@ -830,6 +947,9 @@ export default function BooksWorkspace({
                 >
                   Add journal line
                 </button>
+                {journalEdit && <button type="button" className={`${secondary} ml-2`} onClick={() => setJournalEdit(null)}>
+                  Cancel edit
+                </button>}
                 <p
                   className={
                     totals?.balanced
@@ -840,6 +960,7 @@ export default function BooksWorkspace({
                   {totals ? totals.balanced ? "Debits and credits balance." : "Debits and credits must balance before posting." : "Enter amounts with up to two decimal places."}
                 </p>
               </Form>
+              </div>
             )}
             <div className="mt-5 space-y-3">
               {displayedJournals.map((journal) => {
@@ -866,9 +987,15 @@ export default function BooksWorkspace({
                       {journal.number}{dateInReference ? "" : ` · ${date(journal.date)}`} · {journal.memo}
                     </summary>
                     <div className="my-3 flex flex-wrap gap-2">
+                      {canWrite && journal.canCorrect && <button type="button" className={secondary}
+                        aria-label={`Edit journal ${journal.number}`} disabled={state.busy || state.loading}
+                        onClick={() => editJournal(journal)}>Edit journal</button>}
                       <button type="button" className={secondary} onClick={() => output(downloadJournal)}>Download Excel</button>
                       <button type="button" className={secondary} onClick={() => output(printJournal)}>Print journal</button>
                     </div>
+                    {journal.correctedBy && <p className="mb-3 text-sm text-slate-600">Corrected by {journal.correctedBy}</p>}
+                    {journal.corrects && <p className="mb-3 text-sm text-slate-600">Corrects {journal.corrects}</p>}
+                    {journal.reverses && <p className="mb-3 text-sm text-slate-600">Reverses {journal.reverses}</p>}
                     {journalOutputError?.id === journal.id && <Notice error={journalOutputError.message} />}
                     <DataTable rows={rows} columns={["account", "debit", "credit", "memo"]} />
                   </details>
@@ -1138,14 +1265,15 @@ export default function BooksWorkspace({
                             {[
                               ...new Map(
                                 [
-                                  ...entries,
                                   ...(bankEntries[record.accountId] || []),
+                                  ...entries,
                                 ].map((entry) => [entry.id, entry]),
                               ).values(),
                             ]
                               .filter(
                                 (entry) =>
                                   entry.accountId === record.accountId &&
+                                  !("correctionHistory" in entry && entry.correctionHistory) &&
                                   !entry.statementLine &&
                                   !data.reconciliations.some((reconciliation) =>
                                     reconciliation.lines.some(

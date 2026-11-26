@@ -208,6 +208,68 @@ test('editing, adding and removing lines keeps each memo attached to its entry',
   assert.equal(control(ui, 'Memo · line 3').props.value, 'New account entry');
 });
 
+test('journal account search matches code and name while keeping the current selection', () => {
+  const ui = workspace();
+  const search = control(ui, 'Search accounts · line 1');
+  search.props.onChange({ target: { value: 'cAsH' } });
+  const account = () => control(ui, 'Account · line 1');
+  assert.equal(account().props.value, '5000');
+  assert.ok(find(account(), (node) => node.type === 'option' && node.props.value === '1000'));
+  assert.ok(!find(account(), (node) => node.type === 'option' && node.props.value === '3000'));
+  control(ui, 'Search accounts · line 1').props.onChange({ target: { value: '3000' } });
+  assert.ok(find(account(), (node) => node.type === 'option' && node.props.value === '3000'));
+  account().props.onChange({ target: { value: '3000' } });
+  assert.equal(account().props.value, '3000');
+  assert.equal(control(ui, 'Search accounts · line 1').props.value, '');
+});
+
+test('credit balance uses exact cents and keeps the other credit lines intact', () => {
+  const ui = workspace({ lines: [
+    { code: '5000', debit: '0.10', credit: '', memo: '' },
+    { code: '5000', debit: '0.20', credit: '', memo: '' },
+    { code: '1000', debit: '', credit: '0.05', memo: '' },
+    { code: '3000', debit: '', credit: '', memo: '' },
+  ] });
+  assert.equal(control(ui, 'Balance credit · line 1').props.disabled, true);
+  control(ui, 'Balance credit · line 4').props.onClick();
+  assert.equal(control(ui, 'Credit (PHP) · line 4').props.value, '0.25');
+  assert.equal(control(ui, 'Credit (PHP) · line 3').props.value, '0.05');
+  control(ui, 'Debit (PHP) · line 1').props.onChange({ target: { value: '0.11' } });
+  control(ui, 'Recalculate credit · line 4').props.onClick();
+  assert.equal(control(ui, 'Credit (PHP) · line 4').props.value, '0.26');
+  assert.match(ui.html(), /Debits and credits balance/);
+});
+
+test('an eligible journal opens a linked correction and leaves the new-journal draft available', async () => {
+  const original = {
+    id: 'original', number: 'JRN-01-11/26/2026', date: '2026-11-26', memo: 'Original', canCorrect: true,
+    entries: [
+      { id: 'exp', accountId: accounts[0].id, account: accounts[0], debit: '15.00', credit: '0', memo: 'Office supplies' },
+      { id: 'bank', accountId: accounts[1].id, account: accounts[1], debit: '0', credit: '15.00' },
+    ],
+  };
+  const result = {
+    reversal: 'JRN-02-11/26/2026',
+    journal: { ...original, id: 'correction', number: 'JRN-03-11/26/2026', memo: 'Corrected', corrects: original.number },
+  };
+  const ui = workspace({ journals: [original], postResults: [result] });
+  control(ui, `Edit journal ${original.number}`).props.onClick();
+  assert.match(ui.html(), /Posting this correction records a reversal and a replacement/);
+  assert.equal(control(ui, 'Memo · line 1').props.value, 'Office supplies');
+  assert.equal(control(ui, 'Credit (PHP) · line 2').props.value, '15.00');
+  const edit = find(ui.tree(), (node) => node.type === shared.Form && node.props.title === `Edit ${original.number}`);
+  assert.equal(edit.props.button, 'Post correction');
+  await edit.props.onSubmit({ memo: 'Corrected' });
+  const [path, body, , method] = ui.calls[0];
+  assert.equal(path, '/books/journals/original');
+  assert.equal(method, 'PATCH');
+  assert.equal(body.date, undefined);
+  assert.equal(body.submissionKey, undefined);
+  assert.match(ui.html(), /Reversal JRN-02-11\/26\/2026\. Replacement JRN-03-11\/26\/2026/);
+  assert.equal(control(ui, 'Memo · line 1').props.value, 'Snacks <and> tea');
+  assert.ok(!find(workspace({ journals: [original], canWrite: false }).tree(), (node) => node.props?.['aria-label'] === `Edit journal ${original.number}`));
+});
+
 test('one journal submission carries distinct line memos even when account codes repeat', async () => {
   const ui = workspace();
   const form = find(ui.tree(), (node) => node.type === shared.Form && node.props.title === 'Post manual journal');
