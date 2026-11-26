@@ -67,6 +67,43 @@ const payment = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+const costReceipt = {
+  id: 'receipt-line-1',
+  productId: 5,
+  sku: 'SKU-5',
+  productName: 'Verified item',
+  grnNumber: 'GRN-5',
+  quantity: 4,
+  receivedAt: new Date('2026-11-02T02:00:00Z'),
+  priorSiteQuantity: 2,
+};
+const costLink = {
+  receiptLineId: costReceipt.id,
+  priorQuantity: 6,
+  priorValue: '80.00',
+  basisReference: 'Approved count IC-12',
+};
+const costBill = (overrides: Record<string, unknown> = {}) =>
+  document({
+    id: 'cost-bill-1',
+    number: 'BILL-5',
+    kind: 'BILL',
+    direction: 'AP',
+    partyId: 'supplier-1',
+    status: 'DRAFT',
+    data: {
+      items: [
+        {
+          accountCode: '1200',
+          quantity: '4',
+          subtotal: '100.00',
+          averageCost: costLink,
+        },
+      ],
+    },
+    ...overrides,
+  });
+
 describe('Phase 3 Finance service business safeguards', () => {
   const db = {
     $transaction: jest.fn(),
@@ -97,8 +134,13 @@ describe('Phase 3 Finance service business safeguards', () => {
       update: jest.fn(),
     },
     landedCost: { findFirst: jest.fn(), update: jest.fn() },
-    product: { findMany: jest.fn(), updateMany: jest.fn() },
-    productCostHistory: { create: jest.fn() },
+    product: {
+      findFirst: jest.fn(),
+      findMany: jest.fn(),
+      updateMany: jest.fn(),
+    },
+    productCostHistory: { create: jest.fn(), findMany: jest.fn() },
+    productAverageCost: { createMany: jest.fn(), findFirst: jest.fn() },
   };
   let service: FinanceService;
   beforeEach(() => {
@@ -538,6 +580,267 @@ describe('Phase 3 Finance service business safeguards', () => {
       }),
     );
   });
+
+  it('lists eligible same-workspace supplier receipts for Finance', async () => {
+    db.supplier.findFirst.mockResolvedValueOnce({ id: 'supplier-1' });
+    db.$queryRaw.mockResolvedValueOnce([costReceipt]);
+    await expect(
+      service.listAverageCostReceipts('Test', actor(), 'supplier-1'),
+    ).resolves.toEqual({
+      supplierId: 'supplier-1',
+      receipts: [costReceipt],
+    });
+    expect(db.supplier.findFirst).toHaveBeenCalledWith({
+      where: { id: 'supplier-1', company: 'Test' },
+      select: { id: true },
+    });
+    await expect(
+      service.listAverageCostReceipts('Test', actor(['Sales']), 'supplier-1'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    db.supplier.findFirst.mockResolvedValueOnce(null);
+    await expect(
+      service.listAverageCostReceipts('Test', actor(), 'foreign-supplier'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a validated, normalized receipt link in the bill draft', async () => {
+    db.supplier.findFirst.mockResolvedValueOnce({ id: 'supplier-1' });
+    db.$queryRaw.mockResolvedValueOnce([costReceipt]);
+    await service.createBill('Test', actor(), {
+      supplierId: 'supplier-1',
+      invoiceReference: 'S-005',
+      currency: 'PHP',
+      exchangeRate: '1',
+      issueDate: '2026-11-20',
+      dueDate: '2026-12-02',
+      items: [
+        {
+          description: 'Verified item',
+          quantity: '4',
+          unitPrice: '25',
+          averageCost: {
+            ...costLink,
+            priorQuantity: '6',
+            priorValue: '80',
+            basisReference: ' Approved count IC-12 ',
+          },
+        },
+      ],
+    });
+    expect(db.financeDocument.create).toHaveBeenCalledWith(
+      containing({
+        data: containing({
+          data: containing({
+            items: [containing({ averageCost: costLink, subtotal: '100.00' })],
+          }),
+        }),
+      }),
+    );
+    expect(postJournal).not.toHaveBeenCalled();
+    expect(db.productAverageCost.createMany).not.toHaveBeenCalled();
+  });
+
+  it('records an approved receipt-date weighted reference from the posted net PHP line', async () => {
+    db.financeDocument.findFirst.mockResolvedValueOnce(costBill());
+    db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([costReceipt]);
+    await service.postDocument('Test', actor(), 'cost-bill-1');
+    expect(db.productAverageCost.createMany).toHaveBeenCalledWith({
+      data: [
+        {
+          ...costLink,
+          company: 'Test',
+          billId: 'cost-bill-1',
+          billLineIndex: 0,
+          approvedBy: 'finance-test',
+          asOf: costReceipt.receivedAt,
+          productId: 5,
+          receivedQuantity: 4,
+          receivedValue: '100.00',
+          quantity: 10,
+          carryingValue: '180.00',
+          unitCost: '18.000000',
+        },
+      ],
+    });
+    expect(postJournal).toHaveBeenCalledTimes(1);
+    expect(postJournal).toHaveBeenCalledWith(
+      db,
+      'Test',
+      expect.any(Object),
+      containing({
+        lines: [
+          { code: '2100', debit: '0.00', credit: '112.00' },
+          { code: '1400', debit: '12.00', credit: '0.00' },
+          { code: '1200', debit: '100.00', credit: '0.00' },
+        ],
+      }),
+    );
+    expect(audit).toHaveBeenCalledWith(
+      db,
+      'Test',
+      expect.any(Object),
+      'VERIFY_AVERAGE_COST',
+      'FinanceDocument',
+      'cost-bill-1',
+      containing({ billNumber: 'BILL-5' }),
+    );
+    db.financeDocument.findFirst.mockResolvedValueOnce(
+      costBill({ status: 'POSTED' }),
+    );
+    await service.postDocument('Test', actor(), 'cost-bill-1');
+    expect(db.productAverageCost.createMany).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['already used', []],
+    ['mismatched quantity', [{ ...costReceipt, quantity: 3 }]],
+    [
+      'insufficient baseline quantity',
+      [{ ...costReceipt, priorSiteQuantity: 7 }],
+    ],
+  ])('rejects a %s receipt before posting', async (_name, receipts) => {
+    db.financeDocument.findFirst.mockResolvedValueOnce(costBill());
+    db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce(receipts);
+    await expect(
+      service.postDocument('Test', actor(), 'cost-bill-1'),
+    ).rejects.toThrow();
+    expect(postJournal).not.toHaveBeenCalled();
+    expect(db.productAverageCost.createMany).not.toHaveBeenCalled();
+  });
+
+  it('enforces approval against the valuation as well as the linked bill', async () => {
+    db.financeDocument.findFirst.mockResolvedValueOnce(costBill());
+    db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([costReceipt]);
+    await expect(
+      service.postDocument('Test', actor(['Finance'], '179.99'), 'cost-bill-1'),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(postJournal).not.toHaveBeenCalled();
+  });
+
+  it('keeps two distinct receipts for the same product on one bill in placement order', async () => {
+    const laterReceipt = {
+      ...costReceipt,
+      id: 'receipt-line-2',
+      receivedAt: new Date('2026-11-13T02:00:00Z'),
+    };
+    db.financeDocument.findFirst.mockResolvedValueOnce(
+      costBill({
+        total: d('224.00'),
+        subtotal: d('200.00'),
+        taxAmount: d('24.00'),
+        data: {
+          items: [
+            {
+              accountCode: '1200',
+              quantity: '4',
+              subtotal: '100.00',
+              averageCost: {
+                ...costLink,
+                receiptLineId: laterReceipt.id,
+                priorQuantity: 8,
+                priorValue: '144.00',
+              },
+            },
+            {
+              accountCode: '1200',
+              quantity: '4',
+              subtotal: '100.00',
+              averageCost: costLink,
+            },
+          ],
+        },
+      }),
+    );
+    db.$queryRaw
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([laterReceipt, costReceipt]);
+    await service.postDocument('Test', actor(), 'cost-bill-1');
+    expect(db.productAverageCost.createMany).toHaveBeenCalledWith({
+      data: [
+        containing({
+          receiptLineId: costReceipt.id,
+          billLineIndex: 1,
+          unitCost: '18.000000',
+        }),
+        containing({
+          receiptLineId: laterReceipt.id,
+          billLineIndex: 0,
+          unitCost: '20.333333',
+        }),
+      ],
+    });
+  });
+
+  it('only skips verification for an explicitly approved linked draft bill and audits the choice', async () => {
+    db.financeDocument.findFirst.mockResolvedValueOnce(costBill());
+    await service.postDocument('Test', actor(), 'cost-bill-1', {
+      skipAverageCost: true,
+    });
+    expect(postJournal).toHaveBeenCalledTimes(1);
+    expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(db.productAverageCost.createMany).not.toHaveBeenCalled();
+    expect(db.financeDocument.update).toHaveBeenCalledWith(
+      containing({
+        data: containing({ data: containing({ averageCostSkipped: true }) }),
+      }),
+    );
+    expect(audit).toHaveBeenCalledWith(
+      db,
+      'Test',
+      expect.any(Object),
+      'POST',
+      'FinanceDocument',
+      'cost-bill-1',
+      containing({ averageCostSkipped: true }),
+    );
+    db.financeDocument.findFirst.mockResolvedValueOnce(
+      costBill({
+        data: { items: [{ accountCode: '1200', subtotal: '100.00' }] },
+      }),
+    );
+    await expect(
+      service.postDocument('Test', actor(), 'cost-bill-1', {
+        skipAverageCost: true,
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(postJournal).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns the latest approved as-of value and omits it after a posted supplier memo', async () => {
+    db.product.findFirst.mockResolvedValue({ id: 5, sku: 'SKU-5' });
+    db.productCostHistory.findMany.mockResolvedValue([]);
+    const verified = {
+      asOf: costReceipt.receivedAt,
+      unitCost: d('18.000000'),
+      quantity: 10,
+      carryingValue: d('180.00'),
+      receiptLine: { receipt: { grnNumber: 'GRN-5' } },
+      bill: { number: 'BILL-5', status: 'POSTED', memos: [] },
+    };
+    db.productAverageCost.findFirst
+      .mockResolvedValueOnce(verified)
+      .mockResolvedValueOnce({
+        ...verified,
+        bill: { ...verified.bill, memos: [{ id: 'posted-credit' }] },
+      });
+    await expect(
+      service.costHistory('Test', actor(), 5),
+    ).resolves.toMatchObject({
+      averageCost: {
+        asOf: costReceipt.receivedAt,
+        unitCost: '18.000000',
+        quantity: 10,
+        carryingValue: '180.00',
+        billNumber: 'BILL-5',
+        grnNumber: 'GRN-5',
+      },
+    });
+    await expect(
+      service.costHistory('Test', actor(), 5),
+    ).resolves.toMatchObject({ averageCost: null });
+  });
+
   it.each([
     { amount: '111.00' },
     {

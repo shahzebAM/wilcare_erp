@@ -219,6 +219,7 @@ model Product {
   requisitionItems PurchaseRequisitionItem[]
   importDocuments Document[]
   costHistory ProductCostHistory[]
+  averageCosts ProductAverageCost[]
   deviceAssets DeviceAsset[]
 
   @@index([company])
@@ -255,6 +256,8 @@ model InventoryMovement {
   
   employeeId     Int?
   employee       Employee?  @relation(fields: [employeeId], references: [id])
+
+  @@index([lotId, type])
 }
 
 // ==========================================
@@ -777,6 +780,7 @@ model GoodsReceiptLine {
   inspectedBy String
   updatedAt DateTime @updatedAt
   lots WarehouseLot[]
+  averageCost ProductAverageCost?
   @@unique([receiptId, shipmentLineId])
   @@index([shipmentLineId])
 }
@@ -826,6 +830,7 @@ model WarehouseLot {
   picks DeliveryPick[]
   @@unique([company, productId, serialNumber])
   @@index([company, productId, warehouseId, status])
+  @@index([receiptLineId])
 }
 
 model CycleCount {
@@ -1058,6 +1063,32 @@ model ProductCostHistory {
   @@index([shipmentId])
 }
 
+model ProductAverageCost {
+  id String @id @default(uuid())
+  company String
+  productId Int
+  receiptLineId String @unique
+  billId String
+  billLineIndex Int
+  asOf DateTime
+  priorQuantity Int
+  priorValue Decimal @db.Decimal(18, 2)
+  receivedQuantity Int
+  receivedValue Decimal @db.Decimal(18, 2)
+  quantity Int
+  carryingValue Decimal @db.Decimal(18, 2)
+  unitCost Decimal @db.Decimal(22, 6)
+  basisReference String
+  approvedBy String
+  createdAt DateTime @default(now())
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  receiptLine GoodsReceiptLine @relation(fields: [receiptLineId], references: [id], onDelete: Restrict)
+  bill FinanceDocument @relation(fields: [billId], references: [id], onDelete: Restrict)
+  @@unique([billId, billLineIndex])
+  @@unique([company, productId, asOf])
+  @@index([productId])
+}
+
 model FinanceDocument {
   id String @id @default(uuid())
   company String
@@ -1086,6 +1117,7 @@ model FinanceDocument {
   relatedDocument FinanceDocument? @relation("DocumentMemos", fields: [relatedDocumentId], references: [id], onDelete: Restrict)
   memos FinanceDocument[] @relation("DocumentMemos")
   allocations FinanceAllocation[]
+  averageCosts ProductAverageCost[]
   @@unique([company, sourceKey])
   @@unique([id, company, direction, partyId])
   @@index([company, direction, status, dueDate])

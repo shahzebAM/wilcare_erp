@@ -40,6 +40,11 @@ import {
   roundMoney,
   sum,
 } from './finance.calculations';
+import {
+  averageCostLink,
+  averageCostReceipts,
+  verifiedBillAverageCosts,
+} from './inventory-average-cost';
 
 const balanceInclude = {
   memos: true,
@@ -523,16 +528,66 @@ export class FinanceService implements OnModuleDestroy {
       select: { id: true, sku: true, name: true, landedCostReference: true },
     });
     if (!product) throw new NotFoundException('Product not found.');
-    const history = await this.prisma.productCostHistory.findMany({
-      where: { company, productId },
-      include: {
-        landedCost: { select: { number: true } },
-        shipment: { select: { shipmentNumber: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
-    return { product, history };
+    const [history, verified] = await Promise.all([
+      this.prisma.productCostHistory.findMany({
+        where: { company, productId },
+        include: {
+          landedCost: { select: { number: true } },
+          shipment: { select: { shipmentNumber: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      }),
+      this.prisma.productAverageCost.findFirst({
+        where: { company, productId },
+        orderBy: { asOf: 'desc' },
+        include: {
+          bill: {
+            select: {
+              number: true,
+              status: true,
+              memos: {
+                where: { status: 'POSTED' },
+                take: 1,
+                select: { id: true },
+              },
+            },
+          },
+          receiptLine: { select: { receipt: { select: { grnNumber: true } } } },
+        },
+      }),
+    ]);
+    const averageCost =
+      verified?.bill.status === 'POSTED' && !verified.bill.memos.length
+        ? {
+            unitCost: verified.unitCost.toFixed(6),
+            asOf: verified.asOf,
+            quantity: verified.quantity,
+            carryingValue: verified.carryingValue.toFixed(2),
+            billNumber: verified.bill.number,
+            grnNumber: verified.receiptLine.receipt.grnNumber,
+          }
+        : null;
+    return { product, history, averageCost };
+  }
+
+  async listAverageCostReceipts(
+    company: string,
+    actor: Actor,
+    supplierId: string,
+  ) {
+    this.require(actor, 'finance', true);
+    if (
+      !(await this.prisma.supplier.findFirst({
+        where: { id: supplierId, company },
+        select: { id: true },
+      }))
+    )
+      throw new NotFoundException('Supplier not found in this workspace.');
+    return {
+      supplierId,
+      receipts: await averageCostReceipts(this.prisma, company, supplierId),
+    };
   }
 
   async invoiceFromDelivery(company: string, actor: Actor, body: unknown) {
@@ -767,7 +822,14 @@ export class FinanceService implements OnModuleDestroy {
     const dueDate = requiredDate(input.dueDate, 'Due date');
     if (dueDate < issueDate)
       throw new BadRequestException('Due date cannot precede the bill date.');
-    const calculated = billCalculation(v.rows(input.items), rate);
+    const rawItems = v.rows(input.items);
+    const calculated = billCalculation(rawItems, rate);
+    const items = calculated.items.map((item, index) => {
+      const link = rawItems[index].averageCost;
+      return link === undefined
+        ? item
+        : { ...item, averageCost: averageCostLink(link) };
+    });
     const importExpenseId = v.text(
       input.importExpenseId,
       'Import expense',
@@ -782,6 +844,7 @@ export class FinanceService implements OnModuleDestroy {
         }))
       )
         throw new NotFoundException('Supplier not found in this workspace.');
+      await verifiedBillAverageCosts(tx, company, supplierId, items);
       if (importExpenseId) {
         const expense = await tx.importExpense.findFirst({
           where: { id: importExpenseId, shipment: { company } },
@@ -829,7 +892,7 @@ export class FinanceService implements OnModuleDestroy {
           taxAmount: calculated.taxAmount,
           total: calculated.total,
           data: json({
-            items: calculated.items,
+            items,
             invoiceReference,
             importExpenseId: importExpenseId ?? null,
             settlementCurrency: 'PHP',
@@ -984,8 +1047,17 @@ export class FinanceService implements OnModuleDestroy {
     return lines;
   }
 
-  async postDocument(company: string, actor: Actor, documentId: string) {
+  async postDocument(
+    company: string,
+    actor: Actor,
+    documentId: string,
+    body?: unknown,
+  ) {
     this.require(actor, 'finance', true);
+    const skipAverageCost =
+      body === undefined ? undefined : v.object(body).skipAverageCost;
+    if (skipAverageCost !== undefined && typeof skipAverageCost !== 'boolean')
+      throw new BadRequestException('Average cost skip must be true or false.');
     return this.transaction(company, async (tx) => {
       const document = await this.lockDocument(tx, company, documentId);
       assertApproval(actor, company, document.total);
@@ -997,6 +1069,36 @@ export class FinanceService implements OnModuleDestroy {
         throw new ConflictException(
           'Only draft invoices and bills can be posted.',
         );
+      const billItems =
+        document.kind === 'BILL' ? v.object(document.data).items : undefined;
+      if (
+        skipAverageCost &&
+        !(
+          Array.isArray(billItems) &&
+          billItems.some(
+            (line: unknown) => v.object(line).averageCost !== undefined,
+          )
+        )
+      )
+        throw new BadRequestException(
+          'Only a draft bill with a receipt cost link can skip average cost.',
+        );
+      const averages =
+        Array.isArray(billItems) && !skipAverageCost
+          ? await verifiedBillAverageCosts(
+              tx,
+              company,
+              document.partyId,
+              billItems,
+            )
+          : [];
+      for (const average of averages) {
+        assertApproval(
+          actor,
+          company,
+          money(average.carryingValue, 'Verified inventory value'),
+        );
+      }
       const accounts = await postingAccounts(tx, company);
       const itemAccounts = await this.invoiceItemAccounts(
         tx,
@@ -1023,15 +1125,55 @@ export class FinanceService implements OnModuleDestroy {
           data: json({
             ...v.object(document.data),
             postingAccounts: accounts,
+            ...(skipAverageCost && { averageCostSkipped: true }),
             ...(Object.keys(itemAccounts).length && {
               itemPostingAccounts: itemAccounts,
             }),
           }),
         },
       });
+      if (averages.length) {
+        await tx.productAverageCost.createMany({
+          data: averages.map((average) => ({
+            ...average,
+            company,
+            billId: document.id,
+            approvedBy: actor.username,
+          })),
+        });
+        await audit(
+          tx,
+          company,
+          actor,
+          'VERIFY_AVERAGE_COST',
+          'FinanceDocument',
+          document.id,
+          {
+            billNumber: document.number,
+            items: averages.map(
+              ({
+                productId,
+                receiptLineId,
+                asOf,
+                quantity,
+                carryingValue,
+                unitCost,
+              }) => ({
+                productId,
+                receiptLineId,
+                asOf: asOf.toISOString(),
+                quantity,
+                carryingValue,
+                unitCost,
+              }),
+            ),
+          },
+        );
+      }
       await audit(tx, company, actor, 'POST', 'FinanceDocument', document.id, {
         number: document.number,
         total: document.total.toFixed(2),
+        ...(skipAverageCost && { averageCostSkipped: true }),
       });
       return record;
     });
