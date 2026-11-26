@@ -187,7 +187,45 @@ test('read-only Books access displays the product accounts without a save action
   assert.equal(ui.writes.length, 0);
 });
 
-function financePresentation({ canWrite, tab = 'documents', invoice }) {
+test('item average cost displays the exact verified per-unit value and bill provenance', () => {
+  const requests = [];
+  const { ProductAverageCost } = load('ProfilePanels.tsx', {
+    './shared': {},
+    './api': {
+      date: () => '11/30/2026',
+      usePhase3Data(...args) {
+        requests.push(args);
+        return { data: { averageCost: {
+          unitCost: '12345678901234.123456',
+          asOf: '2026-11-30T00:00:00.000Z',
+          grnNumber: 'GRN-25',
+          billNumber: 'BILL-48',
+        } } };
+      },
+    },
+  });
+  const html = renderToStaticMarkup(createElement(ProductAverageCost, { api: 'http://test', company: 'Wilcare', productId: 17 }));
+  assert.deepEqual(requests, [['http://test', 'Wilcare', '/products/17/cost-history']]);
+  assert.match(html, /₱12,345,678,901,234\.123456/);
+  assert.match(html, /Verified as of 11\/30\/2026 · GRN-25 · BILL-48/);
+});
+
+test('item average cost distinguishes unverified, loading and failed cost lookups', () => {
+  let state;
+  const { ProductAverageCost } = load('ProfilePanels.tsx', {
+    './shared': {},
+    './api': { usePhase3Data: () => state },
+  });
+  const render = () => renderToStaticMarkup(createElement(ProductAverageCost, { api: 'http://test', company: 'Wilcare', productId: 17 }));
+  state = { data: { averageCost: null } };
+  assert.match(render(), /No verified average cost yet/);
+  state = { data: null, loading: true };
+  assert.match(render(), /Loading average cost/);
+  state = { data: null, error: 'Request failed' };
+  assert.match(render(), /Average cost is unavailable\. Request failed/);
+});
+
+function financePresentation({ canWrite, tab = 'documents', invoice, bills = [] }) {
   const customer = { id: 'customer-1', name: 'Test Clinic' };
   const documents = [
     { id: 'invoice-1', partyId: customer.id, number: 'INV-001', direction: 'AR', kind: 'INVOICE', status: 'POSTED', outstanding: '250.00' },
@@ -210,7 +248,7 @@ function financePresentation({ canWrite, tab = 'documents', invoice }) {
       ...api,
       usePhase3Data: (_api, _company, path) => ({
         data: path === '/finance/overview'
-          ? { customers: [customer], suppliers: [], documents, payments: [], paymentRequests: [], deliveries: [] }
+          ? { customers: [customer], suppliers: [], documents: [...documents, ...bills], payments: [], paymentRequests: [], deliveries: [] }
           : { documents, aging: {}, totalOutstanding: '360.00' },
         loading: false,
       }),
@@ -232,4 +270,12 @@ test('receiving payment from an invoice preselects the customer and shows only e
   assert.match(html, /Allocate to INV-001/);
   assert.doesNotMatch(html, /Allocate to INV-002|Allocate to INV-003/);
   assert.match(html, /Post received payment/);
+});
+
+test('bill-only recovery appears only for drafts with average cost evidence and posting access', () => {
+  const bill = { id: 'linked', number: 'BILL-48', direction: 'AP', kind: 'BILL', status: 'DRAFT', total: '200.00', data: { items: [{ averageCost: { receiptLineId: 'receipt-1' } }] } };
+  const bills = [bill, { ...bill, id: 'posted', status: 'POSTED' }, { ...bill, id: 'ordinary', data: { items: [{}] } }];
+  const withAccess = financePresentation({ canWrite: true, bills });
+  assert.equal(withAccess.match(/Post without average cost/g)?.length, 1);
+  assert.doesNotMatch(financePresentation({ canWrite: false, bills }), /Post without average cost/);
 });

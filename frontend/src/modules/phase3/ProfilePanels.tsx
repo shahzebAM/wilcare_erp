@@ -138,6 +138,51 @@ export function CustomerFinanceBalance({
   );
 }
 
+type VerifiedAverageCost = {
+  unitCost: string;
+  asOf: string;
+  billNumber: string;
+  grnNumber: string;
+};
+
+export function ProductAverageCost({ api, company, productId }: {
+  api: string;
+  company: string;
+  productId: number;
+}) {
+  const state = usePhase3Data<{ averageCost?: VerifiedAverageCost | null }>(
+    api,
+    company,
+    `/products/${productId}/cost-history`,
+  );
+  const value = !state.loading && !state.error ? state.data?.averageCost : undefined;
+  const unitCost = value && typeof value.unitCost === 'string' && /^(\d+)\.(\d{6})$/.exec(value.unitCost);
+  return (
+    <dl className="item-editor-cost">
+      <dt>Average cost</dt>
+      {value && unitCost ? (
+        <>
+          <dd><strong>₱{BigInt(unitCost[1]).toLocaleString('en-PH')}.{unitCost[2]}</strong> per unit</dd>
+          <dd>Verified as of {date(value.asOf)} · {value.grnNumber} · {value.billNumber}</dd>
+        </>
+      ) : (
+        <dd>
+          {state.loading ? <span role="status">Loading average cost…</span> : state.error ? (
+            <>
+              <span role="alert">Average cost is unavailable. {state.error}</span>{' '}
+              <button type="button" className="item-editor-secondary" onClick={state.refresh}>Retry</button>
+            </>
+          ) : value === null ? (
+            'No verified average cost yet. Link a warehouse receipt on a supplier bill and confirm the stock value before posting.'
+          ) : (
+            'Average cost is unavailable on the connected backend.'
+          )}
+        </dd>
+      )}
+    </dl>
+  );
+}
+
 export function ProductCostHistory({
   api,
   company,

@@ -8,7 +8,7 @@ import ts from 'typescript';
 // financial expressions, pagination, badges and data-bound JSX. Only CSS and
 // the accessibility attributes added to the existing controls are excluded.
 const baseline = {
-  MasterInventory: '7aa203bd1f36522c396b5324c9af1980b79d9f9b7e97e71cd4efc1e3edeedc50',
+  MasterInventory: 'a76ccb9ba3f8940f1fd6591787f7e9e5b29e9f44b40f8bce1b2044ddefb1fd00',
   CustomerModule: 'a72d82d658f827cf080b81683a0c30f5a45f21ecb708da1d5ffd862b596665c7',
 };
 

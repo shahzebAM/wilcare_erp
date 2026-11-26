@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { ProductCostHistory, ProductPostingAccounts } from './phase3/ProfilePanels';
+import { ProductAverageCost, ProductCostHistory, ProductPostingAccounts } from './phase3/ProfilePanels';
 import type { ProductPostingFields } from './phase3/ProfilePanels';
 import { money } from './phase3/api';
 import * as XLSX from 'xlsx';
@@ -1089,13 +1089,14 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                 </div>
               </details>
             )}
-            {canFinance && (
+            {canFinance && (editedProduct ? (
+              <ProductAverageCost key={`${selectedCompany}:${editedProduct.id}`} api={API_BASE_URL} company={selectedCompany} productId={editedProduct.id} />
+            ) : (
               <dl className="item-editor-cost">
                 <dt>Average cost</dt>
-                <dd><strong>Unavailable</strong></dd>
-                <dd>Requires a verified opening inventory value and item-linked warehouse bill costs.</dd>
+                <dd>Available after posting a supplier bill linked to this item’s warehouse receipt.</dd>
               </dl>
-            )}
+            ))}
           </section>
 
           <section className="item-editor-card" aria-labelledby="item-additional-title">

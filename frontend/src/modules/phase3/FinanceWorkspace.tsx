@@ -343,54 +343,147 @@ function LandedCostForm({
   );
 }
 
+type ReceiptCostBasis = {
+  receiptLineId: string;
+  priorQuantity: string;
+  priorValue: string;
+  basisReference: string;
+};
+type SupplierReceipt = {
+  id: string;
+  productId: number;
+  sku: string;
+  productName: string;
+  grnNumber: string;
+  quantity: number;
+  receivedAt: string;
+  priorSiteQuantity?: number;
+};
+type BillLineDraft = {
+  description: string;
+  quantity: string;
+  unitPrice: string;
+  taxRate: string;
+  accountCode: string;
+  averageCost?: ReceiptCostBasis;
+};
+const emptyBillLine: BillLineDraft = {
+  description: "",
+  quantity: "1",
+  unitPrice: "",
+  taxRate: "0",
+  accountCode: "5000",
+};
+
 function BillForm({
+  api,
+  company,
   suppliers,
   run,
   busy,
 }: {
+  api: string;
+  company: string;
   suppliers: Party[];
   run: Run;
   busy: boolean;
 }) {
-  const [lines, setLines] = useState([
-    {
-      description: "",
-      quantity: "1",
-      unitPrice: "",
-      taxRate: "0",
-      accountCode: "5000",
-    },
-  ]);
+  const [lines, setLines] = useState<BillLineDraft[]>([emptyBillLine]);
+  const [supplierId, setSupplierId] = useState("");
+  const [receiptError, setReceiptError] = useState("");
+  const showReceiptLookup =
+    !!supplierId && lines.some((line) => line.accountCode === "1200");
+  const receiptLookup = usePhase3Data<{
+    supplierId: string;
+    receipts: SupplierReceipt[];
+  }>(
+    api,
+    company,
+    `/suppliers/${encodeURIComponent(supplierId)}/average-cost-receipts`,
+    showReceiptLookup,
+  );
+  const receipts =
+    !receiptLookup.loading && !receiptLookup.error &&
+    receiptLookup.data?.supplierId === supplierId
+      ? receiptLookup.data.receipts
+      : [];
+  const receiptsById = new Map(
+    receipts.map((receipt) => [receipt.id, receipt]),
+  );
+  const updateLine = (index: number, update: Partial<BillLineDraft>) => {
+    setReceiptError("");
+    setLines((previous) =>
+      previous.map((line, position) =>
+        position === index ? { ...line, ...update } : line,
+      ),
+    );
+  };
   return (
     <Form
       title="Create supplier bill / import expense bill"
       disabled={busy}
       onSubmit={async (form) => {
-        await run(
-          "/bills",
-          {
-            supplierId: formValue(form, "supplierId"),
-            invoiceReference: formValue(form, "reference"),
-            currency: formValue(form, "currency"),
-            exchangeRate: formValue(form, "rate"),
-            issueDate: formValue(form, "issue"),
-            dueDate: formValue(form, "due"),
-            ...(formValue(form, "expense")
-              ? { importExpenseId: formValue(form, "expense") }
-              : {}),
-            items: lines.map((line) => ({
-              ...line,
-              quantity: Number(line.quantity),
-              taxRate: (Number(line.taxRate) / 100).toFixed(6),
-            })),
-          },
-          "Draft bill created. Post it after review.",
-        );
+        if (
+          lines.some(
+            ({ averageCost }) =>
+              averageCost && !receiptsById.has(averageCost.receiptLineId),
+          )
+        ) {
+          setReceiptError(
+            "Reload receipts or remove the unavailable receipt link before saving.",
+          );
+          return;
+        }
+        if (
+          await run(
+            "/bills",
+            {
+              supplierId,
+              invoiceReference: formValue(form, "reference"),
+              currency: formValue(form, "currency"),
+              exchangeRate: formValue(form, "rate"),
+              issueDate: formValue(form, "issue"),
+              dueDate: formValue(form, "due"),
+              ...(formValue(form, "expense")
+                ? { importExpenseId: formValue(form, "expense") }
+                : {}),
+              items: lines.map(({ averageCost, ...line }) => ({
+                ...line,
+                quantity: Number(line.quantity),
+                taxRate: (Number(line.taxRate) / 100).toFixed(6),
+                ...(averageCost
+                  ? {
+                      averageCost: {
+                        ...averageCost,
+                        priorQuantity: Number(averageCost.priorQuantity),
+                        basisReference: averageCost.basisReference.trim(),
+                      },
+                    }
+                  : {}),
+              })),
+            },
+            "Draft bill created. Post it after review.",
+          )
+        )
+          setReceiptError("");
       }}
     >
       <div className={grid}>
         <Field label="Supplier">
-          <PartySelect parties={suppliers} name="supplierId" />
+          <PartySelect
+            parties={suppliers}
+            name="supplierId"
+            value={supplierId}
+            onChange={(value) => {
+              setSupplierId(value);
+              setReceiptError("");
+              setLines((previous) =>
+                previous.map((line) =>
+                  line.averageCost ? { ...line, averageCost: undefined } : line,
+                ),
+              );
+            }}
+          />
         </Field>
         <Field label="Supplier invoice reference">
           <input required name="reference" className={input} />
@@ -431,92 +524,234 @@ function BillForm({
           <input required name="due" type="date" className={input} />
         </Field>
       </div>
-      {lines.map((line, index) => (
-        <div
-          key={index}
-          className="grid gap-3 rounded-lg border bg-white p-3 sm:grid-cols-5"
-        >
-          {(
-            [
-              "description",
-              "quantity",
-              "unitPrice",
-              "taxRate",
-              "accountCode",
-            ] as const
-          ).map((key) => (
-            <Field
-              label={
-                {
-                  description: "Description",
-                  quantity: "Quantity",
-                  unitPrice: "Unit price",
-                  taxRate: "VAT rate (%)",
-                  accountCode: "Expense account code",
-                }[key]
-              }
-              key={key}
-            >
-              <input
-                required
-                type={
-                  ["quantity", "unitPrice", "taxRate"].includes(key)
-                    ? "number"
-                    : "text"
-                }
-                min={key === "quantity" ? "1" : "0"}
-                max={key === "taxRate" ? "100" : undefined}
-                step={
-                  key === "quantity"
-                    ? "1"
-                    : key === "taxRate"
-                      ? "0.0001"
-                      : "0.000001"
-                }
+      {showReceiptLookup && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className={secondary}
+            onClick={receiptLookup.refresh}
+          >
+            Reload receipts
+          </button>
+          <Notice error={receiptLookup.error} loading={receiptLookup.loading} />
+          {!receiptLookup.loading &&
+            !receiptLookup.error &&
+            !receipts.length && (
+              <p className="text-sm text-slate-600">
+                No eligible placed receipts for this supplier.
+              </p>
+            )}
+        </div>
+      )}
+      <Notice error={receiptError} />
+      {lines.map((line, index) => {
+        const basis = line.averageCost;
+        const selectedReceipt = basis && receiptsById.get(basis.receiptLineId);
+        return (
+          <div
+            key={index}
+            className="grid gap-3 rounded-lg border bg-white p-3 sm:grid-cols-5"
+          >
+            {(["description", "quantity", "unitPrice", "taxRate"] as const).map(
+              (key) => (
+                <Field
+                  label={
+                    {
+                      description: "Description",
+                      quantity: "Quantity",
+                      unitPrice: "Unit price",
+                      taxRate: "VAT rate (%)",
+                    }[key]
+                  }
+                  key={key}
+                >
+                  <input
+                    required
+                    type={
+                      ["quantity", "unitPrice", "taxRate"].includes(key)
+                        ? "number"
+                        : "text"
+                    }
+                    min={key === "quantity" ? "1" : "0"}
+                    max={key === "taxRate" ? "100" : undefined}
+                    step={
+                      key === "quantity"
+                        ? "1"
+                        : key === "taxRate"
+                          ? "0.0001"
+                          : "0.000001"
+                    }
+                    className={input}
+                    value={line[key]}
+                    readOnly={key === "quantity" && !!basis}
+                    onChange={(event) =>
+                      updateLine(index, { [key]: event.target.value })
+                    }
+                  />
+                </Field>
+              ),
+            )}
+            <Field label="Posting account code">
+              <select
                 className={input}
-                value={line[key]}
+                value={line.accountCode}
                 onChange={(event) =>
+                  updateLine(index, {
+                    accountCode: event.target.value,
+                    averageCost: undefined,
+                  })
+                }
+              >
+                <option value="5000">5000 · Import expense</option>
+                <option value="1200">1200 · Inventory asset</option>
+                <option value="6000">6000 · Service expense</option>
+              </select>
+            </Field>
+            {line.accountCode === "1200" && (
+              <fieldset className="space-y-3 rounded-lg bg-slate-50 p-3 sm:col-span-5">
+                <Field label="Warehouse receipt for average cost (optional)">
+                  <select
+                    className={input}
+                    disabled={!supplierId}
+                    value={basis?.receiptLineId ?? ""}
+                    onChange={(event) => {
+                      const receipt = receiptsById.get(event.target.value);
+                      if (!receipt) {
+                        updateLine(index, { averageCost: undefined });
+                        return;
+                      }
+                      updateLine(index, {
+                        description: line.description || receipt.productName,
+                        quantity: String(receipt.quantity),
+                        averageCost: {
+                          receiptLineId: receipt.id,
+                          priorQuantity: "",
+                          priorValue: "",
+                          basisReference: "",
+                        },
+                      });
+                    }}
+                  >
+                    <option value="">
+                      {supplierId
+                        ? "No linked receipt"
+                        : "Select a supplier first"}
+                    </option>
+                    {basis && !selectedReceipt && (
+                      <option value={basis.receiptLineId} disabled>
+                        Linked receipt unavailable
+                      </option>
+                    )}
+                    {receipts.map((receipt) => (
+                      <option
+                        key={receipt.id}
+                        value={receipt.id}
+                        disabled={lines.some(
+                          (other, position) =>
+                            position !== index &&
+                            other.averageCost?.receiptLineId === receipt.id,
+                        )}
+                      >
+                        {receipt.grnNumber} · {receipt.sku} ·{" "}
+                        {receipt.productName} · {receipt.quantity} units ·{" "}
+                        {date(receipt.receivedAt)}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                {basis && (
+                  <>
+                    <p className="text-sm text-slate-600">
+                      Confirm the stock quantity and inventory value across all
+                      company sites immediately before this receipt. Posting
+                      uses the bill line amount before VAT to calculate the
+                      average.
+                    </p>
+                    <div className={grid}>
+                      <Field label="Quantity before receipt">
+                        <input
+                          required
+                          type="number"
+                          min={selectedReceipt?.priorSiteQuantity ?? 0}
+                          max={2_147_483_647 - (selectedReceipt?.quantity ?? 0)}
+                          step="1"
+                          className={input}
+                          value={basis.priorQuantity}
+                          onChange={(event) =>
+                            updateLine(index, {
+                              averageCost: {
+                                ...basis,
+                                priorQuantity: event.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field label="Inventory value before receipt (PHP)">
+                        <input
+                          required
+                          inputMode="decimal"
+                          pattern={
+                            basis.priorQuantity &&
+                            Number(basis.priorQuantity) === 0
+                              ? "0+([.]0{1,2})?"
+                              : "[0-9]{1,16}([.][0-9]{1,2})?"
+                          }
+                          title="Enter the verified value with up to two decimal places. Enter 0 when the quantity is zero."
+                          className={input}
+                          value={basis.priorValue}
+                          onChange={(event) =>
+                            updateLine(index, {
+                              averageCost: {
+                                ...basis,
+                                priorValue: event.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </Field>
+                      <Field label="Valuation report or count reference">
+                        <input
+                          required
+                          pattern=".*\S.*"
+                          maxLength={200}
+                          className={input}
+                          value={basis.basisReference}
+                          onChange={(event) =>
+                            updateLine(index, {
+                              averageCost: {
+                                ...basis,
+                                basisReference: event.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </Field>
+                    </div>
+                  </>
+                )}
+              </fieldset>
+            )}
+            {lines.length > 1 && (
+              <button
+                type="button"
+                className={secondary}
+                onClick={() =>
                   setLines((previous) =>
-                    previous.map((row, position) =>
-                      position === index
-                        ? { ...row, [key]: event.target.value }
-                        : row,
-                    ),
+                    previous.filter((_, position) => position !== index),
                   )
                 }
-              />
-            </Field>
-          ))}
-          {lines.length > 1 && (
-            <button
-              type="button"
-              className={secondary}
-              onClick={() =>
-                setLines((previous) =>
-                  previous.filter((_, position) => position !== index),
-                )
-              }
-            >
-              Remove
-            </button>
-          )}
-        </div>
-      ))}
+              >
+                Remove
+              </button>
+            )}
+          </div>
+        );
+      })}
       <button
         type="button"
         className={secondary}
-        onClick={() =>
-          setLines((previous) => [
-            ...previous,
-            {
-              description: "",
-              quantity: "1",
-              unitPrice: "",
-              taxRate: "0",
-              accountCode: "5000",
-            },
-          ])
-        }
+        onClick={() => setLines((previous) => [...previous, emptyBillLine])}
       >
         Add bill line
       </button>
@@ -962,7 +1197,7 @@ export default function FinanceWorkspace({
                     </Field>
                   </div>
                 </Form>
-                <BillForm suppliers={suppliers} run={run} busy={state.busy} />
+                <BillForm key={company} api={api} company={company} suppliers={suppliers} run={run} busy={state.busy} />
                 <Form
                   title="Authorize credit or debit memo"
                   disabled={state.busy}
@@ -1054,6 +1289,29 @@ export default function FinanceWorkspace({
                       <pre className="mt-2 max-h-64 min-w-64 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs">
                         {JSON.stringify(row.data, null, 2)}
                       </pre>
+                      {write &&
+                        row.kind === "BILL" &&
+                        row.status === "DRAFT" &&
+                        asRows(asObject(row.data).items).some((item) => item.averageCost) && (
+                          <button
+                            type="button"
+                            disabled={state.busy}
+                            className={`${secondary} mt-2`}
+                            onClick={() => {
+                              if (window.confirm(
+                                "Post this bill and skip average cost for every linked receipt on it?",
+                              )) {
+                                void run(
+                                  `/documents/${row.id}/post`,
+                                  { skipAverageCost: true },
+                                  "Bill posted. Average cost was skipped.",
+                                );
+                              }
+                            }}
+                          >
+                            Post without average cost
+                          </button>
+                        )}
                     </details>
                     {row.status === "DRAFT" && write ? (
                       <button
