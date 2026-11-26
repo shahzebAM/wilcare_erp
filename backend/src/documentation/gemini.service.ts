@@ -321,20 +321,20 @@ CRITICAL RULES:
     } : null;
   }
 
-  async uploadFileToGemini(filePath: string, mimeType: string, displayName: string) {
+  async uploadFileToGemini(source: string | Buffer, mimeType: string, displayName: string) {
     let uploadResult: GeminiFile | undefined;
     try {
       const normalizedMimeType = this.normalizeMimeType(mimeType, displayName);
-      let uploadSource: string | Blob = filePath;
+      let uploadSource: string | Blob;
       let uploadMimeType = normalizedMimeType;
       if (normalizedMimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
         // Gemini cannot index Office ZIP bytes as a native document. Keep the
         // original in Drive and index its readable body/header/footer content.
-        const parts = await this.docxParts(await readFile(filePath));
+        const parts = await this.docxParts(typeof source === 'string' ? await readFile(source) : source);
         const text = parts.filter(part => part.text).map(part => part.text).join('\n');
         uploadMimeType = 'text/plain';
         uploadSource = new Blob([text], { type: uploadMimeType });
-      }
+      } else uploadSource = typeof source === 'string' ? source : new Blob([new Uint8Array(source)], { type: uploadMimeType });
       uploadResult = await this.ai.files.upload({
         file: uploadSource,
         config: { mimeType: uploadMimeType, displayName },
