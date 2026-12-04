@@ -4,6 +4,10 @@ import type { ProductPostingFields } from './phase3/ProfilePanels';
 import { money } from './phase3/api';
 import * as XLSX from 'xlsx';
 import { getApiAuthHeaders, expireApiSession } from '../lib/apiSession';
+import { productCategoryHierarchy } from '../lib/productCategoryHierarchy';
+import type { ProductCategory, ProductCategoryDraft, ProductCategoryRow } from '../lib/productCategoryHierarchy';
+import ProductCategoryManager from './ProductCategoryManager';
+import ProductCategoryDelete from './ProductCategoryDelete';
 import './catalog-customer-workspace.css';
 
 // --- INTERFACES ---
@@ -13,6 +17,7 @@ interface Product {
   name: string; 
   sku: string; 
   category: string; 
+  productCategoryId?: string | null;
   purchasePrice: number | string | null;
   landedCostReference?: number | string | null;
   sellingPrice: number | string; 
@@ -83,6 +88,62 @@ function ItemField({ label, children, wide = false }: { label: string; children:
   return <label className={`item-editor-field${wide ? ' item-editor-wide' : ''}`}><span>{label}</span>{children}</label>;
 }
 
+function productCategoryName(value: string, categories: string[]) {
+  const name = value.trim();
+  if (!name) return 'General';
+  if (categories.includes(value)) return value;
+  if (categories.includes(name)) return name;
+  const match = name.toLowerCase();
+  return ['General', ...categories].find((category) => category.trim().toLowerCase() === match) ?? name;
+}
+
+const legacyCategoryKey = (name: string) => `legacy:${name}`;
+
+function ProductCategoryField({ categories, legacyNames, value, categoryId, onChange }: {
+  categories: ProductCategoryRow[];
+  legacyNames: string[];
+  value: string;
+  categoryId?: string | null;
+  onChange: (name: string, id: string | null) => void;
+}) {
+  const [newCategory, setNewCategory] = useState<string | null>(null);
+  const roots = categories.filter((category) => category.parentId === null);
+  const names = Array.from(new Set(['General', ...roots.map((category) => category.name), ...legacyNames]));
+  const legacyOptions = names.filter((name) => !roots.some((category) => category.name === name));
+  const selected = categories.find((category) => category.id === categoryId)
+    ?? roots.find((category) => category.name === value);
+
+  return (
+    <div className="item-editor-category">
+      <ItemField label="Category">
+        <select aria-label="Category" value={newCategory !== null ? '' : selected?.id ?? legacyCategoryKey(value || 'General')} onChange={(event) => {
+          const key = event.target.value;
+          setNewCategory(key === '' ? '' : null);
+          const category = categories.find((row) => row.id === key);
+          onChange(category?.name ?? key.slice('legacy:'.length), category?.id ?? null);
+        }}>
+          <option value="">Add new category…</option>
+          {categories.map((category) => <option key={category.id} value={category.id}>{category.path}</option>)}
+          {legacyOptions.map((name) => <option key={name} value={legacyCategoryKey(name)}>{name}</option>)}
+        </select>
+      </ItemField>
+      {newCategory !== null && (
+        <ItemField label="New category name">
+          <input list="category-options" required pattern={'.*\\S.*'} value={newCategory} onChange={(event) => {
+            const name = event.target.value;
+            setNewCategory(name);
+            const category = productCategoryName(name, names);
+            onChange(category, roots.find((row) => row.name === category)?.id ?? null);
+          }} />
+        </ItemField>
+      )}
+      <datalist id="category-options">
+        {names.map((category) => <option key={category} value={category} />)}
+      </datalist>
+    </div>
+  );
+}
+
 const itemPercent = new Intl.NumberFormat('en-PH', { style: 'percent', maximumFractionDigits: 2 });
 
 interface ImportReceipt {
@@ -101,12 +162,16 @@ let globalImageVault: Record<string, string> = {};
 let currentValidImages: Record<string, string> = {};
 let deletedImageVault: Record<string, string> = {}; 
 
-export default function MasterInventory({ selectedCompany, loginUsername, API_BASE_URL, onLogout, onBack, canFinance = false, canViewPostingAccounts = false, canEditPostingAccounts = false }: any) {
+export default function MasterInventory({ selectedCompany, loginUsername, API_BASE_URL, onLogout, onBack, canManageInventory = false, canFinance = false, canViewPostingAccounts = false, canEditPostingAccounts = false }: any) {
   const [costHistoryProduct, setCostHistoryProduct] = useState<Product | null>(null);
-  const isAuthorizedAdmin = loginUsername?.toLowerCase() === 'admin' || loginUsername?.toLowerCase() === 'ali' || loginUsername?.toLowerCase() === 'super admin';
+  const isAuthorizedAdmin = canManageInventory === true;
 
   const [activeView, setActiveView] = useState<'products' | 'movements' | 'warehouses' | 'receiving'>('products');
   const [products, setProducts] = useState<Product[]>([]);
+  const [categoryData, setCategoryData] = useState<{ company: string; rows: ProductCategory[] } | null>(null);
+  const [manageCategories, setManageCategories] = useState(false);
+  const [deletingCategory, setDeletingCategory] = useState(false);
+  const categoryRevision = useRef(0);
   const [movements, setMovements] = useState<Movement[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [hubStock, setHubStock] = useState<WarehouseStock[]>([]);
@@ -136,7 +201,19 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('ALL');
   const [selectedPricingTierFilter, setSelectedPricingTierFilter] = useState<string>('');
 
-  const uniqueCategories = Array.from(new Set(products.map(p => p.category))).sort();
+  function catalogPrice(product: Product) {
+    const price = selectedPricingTierFilter
+      ? product.categoryPrices?.[selectedPricingTierFilter]
+      : product.sellingPrice;
+    return Number(price ?? 0);
+  }
+
+  const workspaceCategories = categoryData && categoryData.company === selectedCompany ? categoryData.rows : undefined;
+  const categories = productCategoryHierarchy(workspaceCategories ?? []);
+  const categoriesById = new Map(categories.map((category) => [category.id, category]));
+  const rootCategoriesByName = new Map(categories.filter((category) => category.parentId === null).map((category) => [category.name, category]));
+  const categoryFor = (product: Product) => categoriesById.get(product.productCategoryId ?? '') ?? rootCategoriesByName.get(product.category);
+  const legacyCategories = Array.from(new Set(products.filter((product) => !categoryFor(product)).map((product) => product.category).filter((name) => name.trim()))).sort();
 
   // Reset pagination back to page 1 whenever you search or switch tabs
   useEffect(() => {
@@ -216,8 +293,9 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
   };
 
   const fetchAllData = useCallback(async () => {
+    const revision = categoryRevision.current;
     try {
-      const [prodRes, movRes, whRes, stkRes, poRes, catRes, grnRes] = await Promise.all([
+      const [prodRes, movRes, whRes, stkRes, poRes, catRes, grnRes, taxonomyRes] = await Promise.all([
         fetch(`${API_BASE_URL}/products?company=${encodeURIComponent(selectedCompany)}`, { headers: { ...getApiAuthHeaders(), 'x-company': selectedCompany } }),
         fetch(`${API_BASE_URL}/inventory-movements?company=${encodeURIComponent(selectedCompany)}`, { headers: { ...getApiAuthHeaders(), 'x-company': selectedCompany } }),
         fetch(`${API_BASE_URL}/warehouses?company=${encodeURIComponent(selectedCompany)}`, { headers: { ...getApiAuthHeaders(), 'x-company': selectedCompany } }),
@@ -226,7 +304,10 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
         fetch(`${API_BASE_URL}/sales/customer-categories?company=${encodeURIComponent(selectedCompany)}`, { headers: { ...getApiAuthHeaders(), 'x-company': selectedCompany } }),
         fetch(`${API_BASE_URL}/importation/receiving-queue`, {
           headers: { ...getApiAuthHeaders(), 'x-company': selectedCompany },
-        }).catch(() => null)
+        }).catch(() => null),
+        fetch(`${API_BASE_URL}/products/categories?company=${encodeURIComponent(selectedCompany)}`, {
+          headers: { ...getApiAuthHeaders(), 'x-company': selectedCompany },
+        }).catch(() => null),
       ]);
       
       let productsList: Product[] = [];
@@ -239,6 +320,10 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
       if (stkRes.ok) setHubStock(await stkRes.json());
       setWarehouseStockAvailableFor(whRes.ok && stkRes.ok ? selectedCompany : null);
       if (poRes.ok) setPurchaseOrders(await poRes.json());
+      if (taxonomyRes?.ok) {
+        const rows: ProductCategory[] = await taxonomyRes.json();
+        if (revision === categoryRevision.current) setCategoryData({ company: selectedCompany, rows });
+      }
       if (grnRes?.ok) {
         setImportReceipts(await grnRes.json());
         setImportReceivingError('');
@@ -252,10 +337,6 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
         const categories = await catRes.json();
         setCustomerCategories(categories);
 
-        if (categories.length > 0 && !selectedPricingTierFilter) {
-            setSelectedPricingTierFilter(categories[0].name);
-        }
-        
         try {
             const pricePromises = categories.map(async (cat: any) => {
                 const res = await fetch(`${API_BASE_URL}/sales/category-prices?company=${encodeURIComponent(selectedCompany)}&categoryName=${encodeURIComponent(cat.name)}`, { headers: { ...getApiAuthHeaders(), 'x-company': selectedCompany } });
@@ -287,14 +368,88 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
             console.error("Error fetching category prices", e);
         }
       }
-      setProducts(productsList);
+      if (revision === categoryRevision.current) setProducts(productsList);
     } catch (e) { 
       setWarehouseStockAvailableFor(null);
       console.error("API Error", e); 
     }
-  }, [API_BASE_URL, selectedCompany, selectedPricingTierFilter]);
+  }, [API_BASE_URL, selectedCompany]);
 
   useEffect(() => { fetchAllData(); }, [fetchAllData]);
+
+  async function categoryRequest<T>(method: 'POST' | 'PATCH' | 'DELETE', body: unknown, id?: string): Promise<T> {
+    const headers: Record<string, string> = { ...getApiAuthHeaders(), 'x-company': selectedCompany, 'Content-Type': 'application/json' };
+    const response = await fetch(`${API_BASE_URL}/products/categories${id ? '/' + encodeURIComponent(id) : ''}`, {
+      method,
+      headers,
+      body: JSON.stringify(body),
+    });
+    if (response.status === 401 && headers.Authorization === getApiAuthHeaders().Authorization) expireApiSession();
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null);
+      throw new Error(typeof failure?.message === 'string' ? failure.message : 'Could not apply the category change.');
+    }
+    return response.json();
+  }
+
+  const saveCategory = async (draft: Partial<ProductCategoryDraft> & { beforeId?: string | null }, id?: string) => {
+    const { siblingPositions, ...saved } = await categoryRequest<ProductCategory & {
+      siblingPositions?: { id: string; position: number }[];
+    }>(id ? 'PATCH' : 'POST', draft, id);
+    const positions = new Map(siblingPositions?.map(({ id: siblingId, position }) => [siblingId, position]));
+    categoryRevision.current++;
+    setCategoryData((previous) => {
+      const rows = previous && previous.company === selectedCompany ? previous.rows : [];
+      return {
+        company: selectedCompany,
+        rows: [
+          ...rows.filter((row) => row.id !== saved.id).map((row) => ({ ...row, position: positions.get(row.id) ?? row.position })),
+          { ...rows.find((row) => row.id === saved.id), ...saved },
+        ],
+      };
+    });
+    const previousCategory = id ? categoriesById.get(id) : undefined;
+    if (previousCategory && (saved.name !== previousCategory.name || saved.parentId !== previousCategory.parentId)) {
+      setProducts((previous) => previous.map((product) => (
+        product.productCategoryId === id ||
+        (!product.productCategoryId && previousCategory.parentId === null && product.category === previousCategory.name)
+          ? { ...product, productCategoryId: saved.id, category: saved.name }
+          : product
+      )));
+    }
+  };
+
+  const deleteCategory = async (category: ProductCategoryRow, replacementId: string | null) => {
+    setDeletingCategory(true);
+    try {
+      const result = await categoryRequest<{ id: string; movedProducts: number }>('DELETE', { replacementId }, category.id);
+      const replacement = replacementId ? categoriesById.get(replacementId) : undefined;
+      categoryRevision.current++;
+      setCategoryData((previous) => {
+        if (!previous || previous.company !== selectedCompany) return previous;
+        return {
+          ...previous,
+          rows: previous.rows.filter((row) => row.id !== result.id).map((row) => (
+            row.id === replacementId && row.productCount !== undefined
+              ? { ...row, productCount: row.productCount + result.movedProducts }
+              : row
+          )),
+        };
+      });
+      if (replacement) setProducts((previous) => previous.map((product) => (
+        product.productCategoryId === result.id ||
+        (!product.productCategoryId && category.parentId === null && product.category === category.name)
+          ? { ...product, productCategoryId: replacement.id, category: replacement.name }
+          : product
+      )));
+      setSelectedCategoryFilter((current) => current === result.id ? 'ALL' : current);
+    } catch (error) {
+      await fetchAllData();
+      throw error;
+    } finally {
+      setDeletingCategory(false);
+    }
+  };
 
   const pendingReceivables = [
     ...purchaseOrders.filter(po => !po.importManaged && (po.status === 'Received' || po.status === 'Partially Received')),
@@ -308,7 +463,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
   };
 
   const handleDeleteProducts = async (ids: number[]) => {
-    if (!isAuthorizedAdmin) return showToast("Only Administrators can delete products.", "error");
+    if (!isAuthorizedAdmin) return showToast("Super Admin access is required to delete products here.", "error");
     if (!window.confirm(`Are you sure you want to permanently delete ${ids.length} product(s)? This will also erase their entire movement history and stock records.`)) return;
     
     setIsProcessing(true);
@@ -406,6 +561,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
       sku: productForm.sku,
       cmdn: productForm.cmdn || null, // <--- ADD THIS LINE
       category: productForm.category || 'General',
+      ...(productForm.productCategoryId !== undefined && { productCategoryId: productForm.productCategoryId }),
       purchasePrice: productForm.purchasePrice === '' || productForm.purchasePrice == null ? null : Number(productForm.purchasePrice),
       sellingPrice: parseFloat(String(productForm.sellingPrice)) || 0,
       minQuantity: productForm.minQuantity === '' ? 10 : Number(productForm.minQuantity ?? 10),
@@ -746,9 +902,10 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
 
   const handleExportExcel = () => {
     try {
+      const priceColumn = selectedPricingTierFilter ? "Tier Price (₱)" : "General Price (₱)";
       const exportData = products.map(p => ({
         "SKU": p.sku, "Product Name": p.name, "Category": p.category,
-        "Cost Price (₱)": p.purchasePrice, "Tier Price (₱)": p.categoryPrices?.[selectedPricingTierFilter] || 0,
+        "Cost Price (₱)": p.purchasePrice, [priceColumn]: catalogPrice(p),
         "Master Stock": p.currentStock, "Unit": p.unit, "Reorder Level": p.reorderLevel,
         "Barcode": p.barcode || 'N/A', "Status": p.isActive ? "Active" : "Inactive"
       }));
@@ -857,7 +1014,10 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
 
   const filteredProducts = products.filter(p => {
     const matchesSearch = p.name.toLowerCase().includes(searchQuery.toLowerCase()) || p.sku.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesCategory = selectedCategoryFilter === 'ALL' || p.category === selectedCategoryFilter;
+    const category = categoryFor(p);
+    const matchesCategory = selectedCategoryFilter === 'ALL' ||
+      (category ? category.id === selectedCategoryFilter || category.ancestorIds.includes(selectedCategoryFilter)
+        : legacyCategoryKey(p.category) === selectedCategoryFilter);
     return matchesSearch && matchesCategory;
   });
 
@@ -934,16 +1094,15 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                 <ItemField label="CMDN number">
                   <input value={productForm.cmdn ?? ''} onChange={(e) => update('cmdn', e.target.value.toUpperCase())} />
                 </ItemField>
-                <div className="item-editor-category">
-                  <ItemField label="Category">
-                    <input list="category-options" value={productForm.category ?? ''} onChange={(e) => update('category', e.target.value)} />
-                  </ItemField>
-                  <button type="button" className="item-editor-secondary" onClick={() => update('category', '')}>Clear</button>
-                  <datalist id="category-options">
-                    <option value="General" />
-                    {uniqueCategories.filter((category) => category !== 'General').map((category) => <option key={category} value={category} />)}
-                  </datalist>
-                </div>
+                <ProductCategoryField
+                  categories={categories}
+                  legacyNames={legacyCategories}
+                  value={productForm.category ?? ''}
+                  categoryId={productForm.productCategoryId}
+                  onChange={(category, productCategoryId) => setProductForm((previous: typeof productForm) => ({
+                    ...previous, category, productCategoryId: workspaceCategories ? productCategoryId : undefined,
+                  }))}
+                />
                 <ItemField label="Unit of measure">
                   <input value={productForm.unit ?? ''} onChange={(e) => update('unit', e.target.value)} />
                 </ItemField>
@@ -1131,7 +1290,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
   };
 
   return (
-    <div className="directory-workspace catalog-workspace flex h-screen w-full bg-[#F8FAFC] font-sans text-slate-900 overflow-hidden">
+    <div className="directory-workspace catalog-workspace catalog-grid-view flex h-screen w-full bg-[#F8FAFC] font-sans text-slate-900 overflow-hidden">
       {canFinance && costHistoryProduct && <ProductCostHistory api={API_BASE_URL} company={selectedCompany} product={costHistoryProduct} onClose={() => setCostHistoryProduct(null)} />}
       
       {toast && (
@@ -1178,7 +1337,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
             <button onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)} className="catalog-menu-toggle md:hidden font-black text-slate-900 px-3 py-2 bg-slate-100 rounded-lg text-xs shrink-0">MENU</button>
             <div className="directory-title truncate hidden sm:block">
               <h2 className="text-xl sm:text-2xl font-black text-slate-900 uppercase tracking-tighter truncate">
-                {activeView === 'products' ? 'Product Catalog' : activeView === 'movements' ? 'Historical Ledger' : activeView === 'warehouses' ? 'Warehouses' : 'Physical Receiving'}
+                {activeView === 'products' ? 'Product Catalog' : activeView === 'movements' ? 'Stock Ledger' : activeView === 'warehouses' ? 'Warehouses' : 'Receiving'}
               </h2>
             </div>
           </div>
@@ -1205,8 +1364,11 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                     className="px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold uppercase outline-none focus:ring-2 focus:ring-blue-500 shadow-sm cursor-pointer text-slate-700 w-full xl:w-48 appearance-none"
                   >
                     <option value="ALL">All Prod Categories</option>
-                    {uniqueCategories.map(cat => (
-                      <option key={cat} value={cat}>{cat}</option>
+                    {categories.map((category) => (
+                      <option key={category.id} value={category.id}>{category.path}</option>
+                    ))}
+                    {legacyCategories.map((name) => (
+                      <option key={name} value={legacyCategoryKey(name)}>{name}</option>
                     ))}
                   </select>
 
@@ -1217,7 +1379,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                     onChange={(e) => setSelectedPricingTierFilter(e.target.value)} 
                     className="px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold uppercase outline-none focus:ring-2 focus:ring-amber-500 shadow-sm cursor-pointer text-slate-700 w-full xl:w-48 appearance-none"
                   >
-                    {customerCategories.length === 0 && <option value="">No Tiers Available</option>}
+                    <option value="">General price</option>
                     {customerCategories.map(cat => (
                       <option key={cat.id} value={cat.name}>Tier: {cat.name}</option>
                     ))}
@@ -1235,6 +1397,15 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                 </div>
                 
                 <div className="catalog-actions flex flex-wrap gap-2 shrink-0">
+                  {isAuthorizedAdmin && (
+                    <button type="button" className="item-editor-secondary" onClick={() => {
+                      if (workspaceCategories) setManageCategories(true);
+                      else {
+                        showToast('Categories are still loading. Try again shortly.', 'error');
+                        void fetchAllData();
+                      }
+                    }}>Manage categories</button>
+                  )}
                   {isAuthorizedAdmin && customerCategories.length > 0 && (
                     <button onClick={() => setBulkPricingModal({ isOpen: true, tier: customerCategories[0]?.name || '', percentage: '' })} className="w-full sm:w-auto px-5 py-2.5 bg-amber-50 border border-amber-200 text-amber-700 font-bold uppercase text-[10px] rounded-xl shadow-sm hover:bg-amber-100 transition-colors">Bulk Pricing</button>
                   )}
@@ -1260,7 +1431,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
               </div>
 
               {selectedProductIds.length > 0 && (
-                <div className="bg-blue-50 border border-blue-200 p-3 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-sm animate-in slide-in-from-top-2 shrink-0">
+                <div className="catalog-selection bg-blue-50 border border-blue-200 flex flex-wrap items-center justify-between animate-in slide-in-from-top-2 shrink-0">
                   <div className="font-black text-blue-900 uppercase text-xs tracking-widest px-2">{selectedProductIds.length} ITEMS SELECTED</div>
                   <div className="flex flex-wrap gap-2">
                     <button onClick={() => openBulkTx('RECEIVE')} className="px-4 py-2 bg-emerald-500 text-white font-bold uppercase text-[10px] rounded-lg shadow-sm hover:bg-emerald-600 transition-colors">Receive</button>
@@ -1277,83 +1448,89 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
               {/* STICKY SCROLLING TABLE CONTAINER */}
               <div className="directory-table-card flex-1 bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden flex flex-col min-h-0">
                 <div className="directory-table-scroll flex-1 overflow-auto w-full relative" tabIndex={0} role="region" aria-label="Product catalog table">
-                  <table className="catalog-table w-full text-left text-xs border-collapse table-fixed min-w-[1200px]">
+                  <table className="catalog-table w-full text-left table-fixed">
                     <thead className="bg-slate-50 sticky top-0 z-20 shadow-sm border-b border-slate-200">
                       <tr>
-                        <th className="py-3 px-4 w-12 text-center border-b border-slate-200 align-middle">
-                          <input type="checkbox" checked={selectedProductIds.length === filteredProducts.length && filteredProducts.length > 0} onChange={() => toggleSelectAll(filteredProducts)} className="w-3.5 h-3.5 rounded border-slate-300 cursor-pointer" />
+                        <th scope="col" className="text-center">
+                          <input type="checkbox" aria-label="Select all matching products" checked={selectedProductIds.length === filteredProducts.length && filteredProducts.length > 0} onChange={() => toggleSelectAll(filteredProducts)} className="w-3.5 h-3.5 rounded border-slate-300 cursor-pointer" />
                         </th>
-                        <th className="py-2 px-4 w-[30%] border-b border-slate-200 align-middle">
-                          <div className="relative">
-                            <svg className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
-                            <input 
-                              type="text" 
+                        <th scope="col">
+                          <div className="catalog-search relative">
+                            <svg className="absolute text-slate-400" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
+                            <input
+                              type="text"
                               aria-label="Search products by SKU or name"
-                              placeholder="SEARCH SKU OR NAME..." 
-                              value={searchQuery} 
-                              onChange={(e) => setSearchQuery(e.target.value)} 
-                              className="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-bold uppercase outline-none focus:ring-2 focus:ring-blue-500 transition-shadow shadow-sm" 
+                              placeholder="Search SKU or name"
+                              value={searchQuery}
+                              onChange={(e) => setSearchQuery(e.target.value)}
+                              className="w-full bg-white border outline-none"
                             />
                           </div>
                         </th>
-                        <th className="py-3 px-4 font-black text-slate-500 uppercase tracking-widest text-[9px] w-[12%] border-b border-slate-200 align-middle">Category</th>
-                        <th className="py-3 px-4 font-black text-slate-500 uppercase tracking-widest text-[9px] w-[15%] border-b border-slate-200 align-middle">
-                          {selectedPricingTierFilter ? `Tier: ${selectedPricingTierFilter}` : 'Tier Price'}
+                        <th scope="col">Category</th>
+                        <th scope="col" className="text-right">
+                          {selectedPricingTierFilter ? `Tier: ${selectedPricingTierFilter}` : 'General price'}
                         </th>
-                        <th className="py-3 px-4 font-black text-slate-500 uppercase tracking-widest text-[9px] text-center w-[10%] border-b border-slate-200 align-middle">Master Stock</th>
-                        <th className="py-3 px-4 font-black text-slate-500 uppercase tracking-widest text-[9px] text-center w-[10%] border-b border-slate-200 align-middle">
+                        <th scope="col" className="text-right">Cost</th>
+                        <th scope="col" className="text-right">Master Stock</th>
+                        <th scope="col" className="text-right">
                           {selectedHubFilter === 'ALL' ? 'Hub Stock (All)' : `Hub Stock`}
                         </th>
-                        <th className="py-3 px-4 font-black text-slate-500 uppercase tracking-widest text-[9px] text-center w-[20%] border-b border-slate-200 align-middle">Settings</th>
+                        <th scope="col" className="text-center">Settings</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-100 bg-white">
+                    <tbody className="bg-white">
                       {filteredProducts.length === 0 ? (
-                        <tr><td colSpan={7} className="py-12 text-center text-slate-400 font-medium">No items found matching your filters.</td></tr>
+                        <tr><td colSpan={8} className="catalog-empty text-center text-slate-500">No items found matching your filters.</td></tr>
                       ) : (
                         paginatedProducts.map(p => {
-                          const displayPrice = Number(p.categoryPrices?.[selectedPricingTierFilter] || 0);
+                          const displayPrice = catalogPrice(p);
+                          const costHistoryLabel = p.landedCostReference == null
+                            ? 'View landed cost history'
+                            : 'Landed reference: ₱' + Number(p.landedCostReference).toFixed(2);
                             
                           return (
                             <tr key={p.id} className={`hover:bg-slate-50 transition-colors group ${selectedProductIds.includes(p.id) ? 'bg-blue-50/20' : ''}`}>
-                              <td className="py-2.5 px-4 text-center align-middle">
-                                <input type="checkbox" checked={selectedProductIds.includes(p.id)} onChange={() => toggleSelection(p.id)} className="w-3.5 h-3.5 rounded border-slate-300 cursor-pointer" />
+                              <td className="text-center">
+                                <input type="checkbox" aria-label={'Select ' + p.sku} checked={selectedProductIds.includes(p.id)} onChange={() => toggleSelection(p.id)} className="w-3.5 h-3.5 rounded border-slate-300 cursor-pointer" />
                               </td>
-                          <td className="py-2.5 px-4 align-middle">
-                                <div className="flex items-center gap-3">
+                              <td>
+                                <div className="catalog-product-info">
                                   {p.imageUrl && typeof p.imageUrl === 'string' && p.imageUrl.length > 0 ? (
-                                    <img src={p.imageUrl} alt={p.name} className="w-10 h-10 rounded-lg object-cover border border-slate-200 cursor-pointer shadow-sm shrink-0" onClick={() => setPreviewImage(p.imageUrl || '')} />
+                                    <img src={p.imageUrl} alt={p.name} className="catalog-thumbnail object-cover cursor-pointer" onClick={() => setPreviewImage(p.imageUrl || '')} />
                                   ) : (
-                                    <div className="w-10 h-10 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-center text-[8px] font-bold uppercase text-center text-slate-300 cursor-pointer shrink-0" onClick={() => { if(globalImageVault[p.sku]) setPreviewImage(globalImageVault[p.sku]); }}>No Img</div>
+                                    <div className="catalog-thumbnail bg-slate-50 cursor-pointer" title="No image" onClick={() => { if(globalImageVault[p.sku]) setPreviewImage(globalImageVault[p.sku]); }}></div>
                                   )}
-                             <div className="min-w-0 flex flex-col items-start w-full">
-                                    <div className="font-bold text-xs text-slate-900 uppercase leading-tight whitespace-normal break-words max-w-[300px] xl:max-w-full">{p.name}</div>
-                                    <div className="mt-1 font-mono text-xs font-black text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-md border border-indigo-100 truncate shadow-sm inline-block">{p.sku}</div>
-                                    {p.cmdn && (
-                                      <div className="mt-1 font-mono text-[10px] font-black text-fuchsia-700 bg-fuchsia-50 px-2 py-0.5 rounded border border-fuchsia-200 truncate shadow-sm inline-block tracking-widest">
-                                        CMDN: {p.cmdn}
-                                      </div>
-                                    )}
+                                  <div className="min-w-0">
+                                    <div className="catalog-product-name" title={p.name}>{p.name}</div>
+                                    <div className="catalog-product-codes">
+                                      <span className="catalog-item-code" title={'SKU: ' + p.sku}>{p.sku}</span>
+                                      {p.barcode && p.barcode !== p.sku && (
+                                        <span className="catalog-item-code catalog-barcode">Barcode {p.barcode}</span>
+                                      )}
+                                      {p.cmdn && (
+                                        <span className="catalog-meta">CMDN: {p.cmdn}</span>
+                                      )}
+                                    </div>
                                   </div>
                                 </div>
                               </td>
-                              <td className="py-2.5 px-4 align-middle text-[10px] font-bold text-slate-600 uppercase truncate">
-                                <span className="bg-slate-100 px-2 py-0.5 rounded border border-slate-200">{p.category}</span>
+                              <td className="truncate">
+                                <span title={categoryFor(p)?.path ?? p.category}>{categoryFor(p)?.path ?? p.category}</span>
                               </td>
-                           <td className="py-2.5 px-4 align-middle">
-                                <div className="font-mono text-sm font-black text-amber-600 mb-1.5">
-                                  ₱{displayPrice.toFixed(2)}
-                                </div>
-                                <div className="inline-flex items-center gap-1.5 font-mono text-xs font-black text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-md border border-emerald-200 shadow-sm">
-                                  <span className="text-[9px] uppercase tracking-widest text-emerald-600/70">COST</span>
+                              <td className="catalog-amount text-right font-semibold text-slate-900">
+                                ₱{displayPrice.toFixed(2)}
+                              </td>
+                              <td className="catalog-amount text-right">
+                                <div className="text-slate-700">
                                   {p.purchasePrice == null ? '—' : `₱${Number(p.purchasePrice).toFixed(2)}`}
                                 </div>
-                                {canFinance && <button type="button" className="mt-2 block text-left text-[10px] font-semibold text-cyan-700 hover:underline" onClick={() => setCostHistoryProduct(p)}>{p.landedCostReference == null ? 'View landed cost history' : `Landed reference: ₱${Number(p.landedCostReference).toFixed(2)}`}</button>}
+                                {canFinance && <button type="button" className="catalog-cost-history truncate hover:underline" title={costHistoryLabel} onClick={() => setCostHistoryProduct(p)}>{costHistoryLabel}</button>}
                               </td>
-                              <td className="py-2.5 px-4 align-middle text-center">
-                                <div className={`font-mono text-sm font-black ${p.currentStock <= p.reorderLevel ? 'text-rose-600' : 'text-slate-700'}`}>{p.currentStock} <span className="text-[9px] text-slate-400 font-sans">{p.unit}</span></div>
+                              <td className="catalog-amount text-right">
+                                <div className={`font-semibold ${p.currentStock <= p.reorderLevel ? 'text-rose-600' : 'text-slate-700'}`}>{p.currentStock} <span className="text-[10px] text-slate-500">{p.unit}</span></div>
                               </td>
-                              <td className="py-2.5 px-4 align-middle text-center">
+                              <td className="catalog-amount text-right">
                                 {(() => {
                                   const filteredHubList = hubStock.filter(h => {
                                     const isMatch = (String(h.productId) === String(p.id) || String(h.sku) === String(p.sku));
@@ -1362,11 +1539,11 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                                     return String(h.warehouseId) === String(selectedHubFilter);
                                   });
                                   const displayQty = filteredHubList.reduce((acc, val) => acc + val.quantity, 0);
-                                  return <div className="font-mono text-sm font-black text-slate-700">{displayQty} <span className="text-[9px] text-slate-400 font-sans">{p.unit}</span></div>;
+                                  return <div className="font-semibold text-slate-700">{displayQty} <span className="text-[10px] text-slate-500">{p.unit}</span></div>;
                                 })()}
                               </td>
-                              <td className="py-2.5 px-4 align-middle text-center">
-                                <div className="flex items-center justify-center gap-1">
+                              <td className="text-center">
+                                <div className="catalog-row-actions">
                                   <button onClick={() => openTx([p], 'RECEIVE')} className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded transition-colors" title="Receive into Master Stock">
                                     <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M7 11l5-5m0 0l5 5m-5-5v12" /></svg>
                                   </button>
@@ -1379,7 +1556,6 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                                   <button onClick={() => openTx([p], 'ADJUST')} className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded transition-colors" title="Adjust Physical Master Stock">
                                     <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
                                   </button>
-                                  <div className="w-px h-4 bg-slate-200 mx-1"></div>
                                   <button onClick={() => { setProductForm({ ...p, previousImageUrl: deletedImageVault[p.sku] || globalImageVault[p.sku] || '', categoryPrices: { ...(p.categoryPrices || {}) }, customFields: Object.entries(p.customFields ?? {}).map(([name, value]) => ({ name, value })) }); setProductModal({ isOpen: true, editingId: p.id }); }} className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors" title="Edit Product Specs">
                                     <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" /></svg>
                                   </button>
@@ -1400,7 +1576,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
               </div>
               
           {/* COMPACT FOOTER WITH PAGINATION */}
-              <div className="directory-pagination p-3 bg-slate-50 flex items-center justify-between text-[10px] font-bold text-slate-500 uppercase tracking-widest shrink-0 rounded-b-2xl -mt-4 border-t border-slate-200">
+              <div className="directory-pagination bg-slate-50 flex items-center justify-between text-slate-500 shrink-0 rounded-md border border-slate-200">
                 <div className="px-2">
                   Showing {(currentPage - 1) * itemsPerPage + 1} to {Math.min(currentPage * itemsPerPage, filteredProducts.length)} of {filteredProducts.length}
                 </div>
@@ -1426,79 +1602,70 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
 
           {/* VIEW: RECEIVING (NEW P.O. PLACEMENT QUEUE) */}
           {activeView === 'receiving' && (
-            <div className="catalog-receiving max-w-7xl mx-auto space-y-6 animate-in fade-in duration-300 p-4 sm:p-6">
-              {importReceivingError && <p role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">{importReceivingError}</p>}
-              <div className="bg-white border border-slate-200 rounded-2xl shadow-sm flex flex-col flex-1 overflow-hidden relative">
-                <div className="p-4 border-b border-slate-200 bg-slate-50 flex justify-between items-center shrink-0">
-                  <div>
-                    <h3 className="font-bold text-slate-800 uppercase tracking-widest text-sm">Delivery Placement Queue</h3>
-                    <p className="text-[10px] font-bold text-slate-400 mt-1 uppercase tracking-widest">Assign delivered P.O. items to physical facilities</p>
-                  </div>
-                </div>
-                <div className="flex-1 overflow-auto w-full">
-                  <table className="w-full text-left text-sm whitespace-nowrap min-w-[800px] border-collapse">
-                    <thead className="bg-white shadow-sm sticky top-0 z-20">
-                      <tr>
-                        <th className="py-4 px-6 font-black text-slate-500 uppercase tracking-widest text-[10px] border-b border-slate-200">Ref / P.O. Number</th>
-                        <th className="py-4 px-6 font-black text-slate-500 uppercase tracking-widest text-[10px] border-b border-slate-200">Supplier Origin</th>
-                        <th className="py-4 px-6 font-black text-slate-500 uppercase tracking-widest text-[10px] text-center border-b border-slate-200">Items to Place</th>
-                        <th className="py-4 px-6 font-black text-slate-500 uppercase tracking-widest text-[10px] text-center border-b border-slate-200">Delivery Status</th>
-                        <th className="py-4 px-6 font-black text-slate-500 uppercase tracking-widest text-[10px] text-right border-b border-slate-200">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 bg-white">
-                      {pendingReceivables.length === 0 ? (
-                        <tr><td colSpan={5} className="py-20 text-center text-slate-400 font-medium">No verified deliveries pending placement.</td></tr>
-                      ) : (
-                        pendingReceivables.map(po => {
-                          const itemsToPlace = po.items?.filter((i: any) => i.confirmedQty && i.confirmedQty > 0) || [];
-                          return (
-                            <tr key={po.id} className="hover:bg-slate-50 transition-colors">
-                              <td className="py-4 px-6">
-                                <div className="font-mono text-sm font-black text-sky-700">{po.poNumber}</div>
-                                <div className="text-[10px] font-bold text-slate-400 mt-0.5">Ref: {po.osReference || 'N/A'}</div>
-                              </td>
-                              <td className="py-4 px-6 font-bold text-slate-700 uppercase">{po.supplierName || 'Unknown Vendor'}</td>
-                              <td className="py-4 px-6 text-center font-black text-slate-700">
-                                {itemsToPlace.length} Lines
-                              </td>
-                              <td className="py-4 px-6 text-center">
-                                <span className={`px-2.5 py-1 text-[9px] font-black uppercase tracking-wider rounded-md ${po.status === 'Partially Received' ? 'bg-amber-100 text-amber-700 border border-amber-200' : 'bg-emerald-100 text-emerald-700 border border-emerald-200'}`}>
-                                  {po.status}
-                                </span>
-                              </td>
-                              <td className="py-4 px-6 text-right">
-                                <button onClick={() => { 
-                                    setPlacementPo(po); 
-                                    const initDest: Record<string, string> = {};
-                                    itemsToPlace.forEach((i: any) => initDest[i.id] = 'MASTER');
-                                    setPlacementDestinations(initDest);
-                                  }} 
-                                  className="px-4 py-2 bg-slate-900 text-white rounded-lg text-[10px] font-black uppercase tracking-wider hover:bg-slate-800 transition-colors shadow-sm"
-                                >
-                                  Place Stock
-                                </button>
-                              </td>
-                            </tr>
-                          )
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+            <div className="catalog-receiving catalog-data-view">
+              <div className="catalog-data-toolbar">
+                <h3>Delivery Placement Queue</h3>
+              </div>
+              {importReceivingError && <p role="alert" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">{importReceivingError}</p>}
+              <div className="directory-table-card directory-table-scroll catalog-grid-scroll" tabIndex={0} role="region" aria-label="Receiving queue table">
+                <table className="catalog-data-table catalog-receiving-table w-full text-left">
+                  <thead>
+                    <tr>
+                      <th scope="col">Ref / P.O. Number</th>
+                      <th scope="col">Supplier Origin</th>
+                      <th scope="col" className="text-right">Lines to place</th>
+                      <th scope="col">Delivery Status</th>
+                      <th scope="col" className="text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pendingReceivables.length === 0 ? (
+                      <tr><td colSpan={5} className="catalog-empty text-center">No verified deliveries pending placement.</td></tr>
+                    ) : (
+                      pendingReceivables.map(po => {
+                        const itemsToPlace = po.items?.filter((i: any) => i.confirmedQty && i.confirmedQty > 0) || [];
+                        return (
+                          <tr key={po.id}>
+                            <td>
+                              <div className="catalog-item-code">{po.poNumber}</div>
+                              <div className="catalog-meta">Ref: {po.osReference || 'N/A'}</div>
+                            </td>
+                            <td>{po.supplierName || 'Unknown Vendor'}</td>
+                            <td className="text-right font-semibold">{itemsToPlace.length}</td>
+                            <td>
+                              <span className={`catalog-status ${po.status === 'Partially Received' ? 'bg-amber-100 text-amber-700 border-amber-200' : 'bg-emerald-100 text-emerald-700 border-emerald-200'}`}>
+                                {po.status}
+                              </span>
+                            </td>
+                            <td className="text-right">
+                              <button onClick={() => {
+                                  setPlacementPo(po);
+                                  const initDest: Record<string, string> = {};
+                                  itemsToPlace.forEach((i: any) => initDest[i.id] = 'MASTER');
+                                  setPlacementDestinations(initDest);
+                                }}
+                                className="catalog-table-button bg-slate-900 text-white"
+                              >
+                                Place Stock
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
 
          {/* VIEW: MOVEMENTS (LEDGER) */}
           {activeView === 'movements' && (
-            <div className="catalog-ledger flex flex-col flex-1 h-full w-full max-w-[1600px] mx-auto animate-in fade-in duration-300 p-4 sm:p-6 gap-4 min-h-0">
-              
-              {/* FILTERS CONTAINER */}
-              <div className="catalog-ledger-filters flex flex-col sm:flex-row flex-wrap gap-4 items-end bg-white p-4 rounded-2xl border border-slate-200 shadow-sm shrink-0">
-                <div className="flex flex-col gap-1 w-full sm:w-auto sm:flex-1">
-                  <label className="text-[10px] font-bold uppercase text-slate-500">Transaction Type</label>
-                  <select value={ledgerFilterType} onChange={e => setLedgerFilterType(e.target.value)} className="w-full px-4 py-2.5 border border-slate-200 rounded-xl font-bold outline-none text-sm bg-slate-50 focus:ring-2 focus:ring-blue-500 appearance-none cursor-pointer">
+            <div className="catalog-data-view">
+              <div className="catalog-ledger-filters catalog-data-toolbar">
+                <label>
+                  <span>Transaction Type</span>
+                  <select value={ledgerFilterType} onChange={e => setLedgerFilterType(e.target.value)}>
                     <option value="ALL">All Transactions</option>
                     <option value="RECEIVE">Receives</option>
                     <option value="ISSUE">Issues</option>
@@ -1506,50 +1673,50 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                     <option value="TRANSFER">Transfers</option>
                     <option value="ADJUST">Adjustments</option>
                   </select>
-                </div>
-                <div className="flex flex-col gap-1 w-full sm:w-auto sm:flex-1">
-                  <label className="text-[10px] font-bold uppercase text-slate-500">Start Date</label>
-                  <input type="date" value={ledgerStartDate} onChange={e => setLedgerStartDate(e.target.value)} className="w-full px-4 py-2.5 border border-slate-200 rounded-xl font-bold outline-none text-sm bg-slate-50 focus:ring-2 focus:ring-blue-500" />
-                </div>
-                <div className="flex flex-col gap-1 w-full sm:w-auto sm:flex-1">
-                  <label className="text-[10px] font-bold uppercase text-slate-500">End Date</label>
-                  <input type="date" value={ledgerEndDate} onChange={e => setLedgerEndDate(e.target.value)} className="w-full px-4 py-2.5 border border-slate-200 rounded-xl font-bold outline-none text-sm bg-slate-50 focus:ring-2 focus:ring-blue-500" />
-                </div>
-                <div className="flex w-full sm:w-auto sm:ml-auto">
-                  <button onClick={() => { setLedgerFilterType('ALL'); setLedgerStartDate(''); setLedgerEndDate(''); }} className="w-full sm:w-auto px-5 py-2.5 border border-slate-200 rounded-xl font-bold uppercase text-xs hover:bg-slate-50 transition-colors h-[42px]">Clear Filters</button>
-                </div>
+                </label>
+                <label>
+                  <span>Start Date</span>
+                  <input type="date" value={ledgerStartDate} onChange={e => setLedgerStartDate(e.target.value)} />
+                </label>
+                <label>
+                  <span>End Date</span>
+                  <input type="date" value={ledgerEndDate} onChange={e => setLedgerEndDate(e.target.value)} />
+                </label>
+                <button onClick={() => { setLedgerFilterType('ALL'); setLedgerStartDate(''); setLedgerEndDate(''); }} className="catalog-table-button border border-slate-200 hover:bg-slate-50">Clear Filters</button>
               </div>
 
-              <div className="directory-table-card directory-table-scroll bg-white border border-slate-200 rounded-2xl shadow-sm overflow-x-auto" tabIndex={0} role="region" aria-label="Stock ledger table">
-                <table className="w-full text-left border-collapse min-w-[1000px]">
-                  <thead className="bg-slate-50 border-b border-slate-200">
+              <div className="directory-table-card directory-table-scroll catalog-grid-scroll" tabIndex={0} role="region" aria-label="Stock ledger table">
+                <table className="catalog-data-table catalog-ledger-table w-full text-left">
+                  <thead>
                     <tr>
-                      <th className="py-4 px-5 text-xs font-bold uppercase tracking-widest text-slate-500">Timestamp</th>
-                      <th className="py-4 px-5 text-xs font-bold uppercase tracking-widest text-slate-500">Item</th>
-                      <th className="py-4 px-5 text-xs font-bold uppercase tracking-widest text-slate-500">Type / Qty</th>
-                      <th className="py-4 px-5 text-xs font-bold uppercase tracking-widest text-slate-500">Audit Info</th>
+                      <th scope="col">Timestamp</th>
+                      <th scope="col">Item</th>
+                      <th scope="col">Type / Qty</th>
+                      <th scope="col">Audit Info</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody>
                     {filteredMovements.map(m => (
-                      <tr key={m.id} className="hover:bg-slate-50 transition-colors">
-                        <td className="py-4 px-5 text-xs font-medium text-slate-500">{new Date(m.date).toLocaleString()}</td>
-                        <td className="py-4 px-5">
-                          <div className="font-black text-slate-900 text-sm uppercase">{m.productName}</div>
-                          <div className="text-[10px] font-bold text-slate-500 mt-0.5">{m.sku}</div>
+                      <tr key={m.id}>
+                        <td>{new Date(m.date).toLocaleString()}</td>
+                        <td>
+                          <div className="catalog-product-name">{m.productName}</div>
+                          <span className="catalog-item-code" title={'SKU: ' + m.sku}>{m.sku}</span>
                         </td>
-                        <td className="py-4 px-5">
-                          <span className={`px-2.5 py-1 rounded-md text-[10px] font-black uppercase ${m.type === 'RECEIVE' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : m.type === 'RETURN' ? 'bg-sky-50 text-sky-700 border border-sky-200' : m.type === 'ISSUE' ? 'bg-rose-50 text-rose-700 border border-rose-200' : m.type === 'TRANSFER' ? 'bg-amber-50 text-amber-700 border border-amber-200' : m.type === 'ADJUST' ? 'bg-indigo-50 text-indigo-700 border border-indigo-200' : 'bg-slate-100 text-slate-700 border border-slate-200'}`}>{m.type}</span>
-                          <span className="ml-3 font-black text-slate-900">{m.quantity}</span>
+                        <td>
+                          <div className="catalog-movement-quantity">
+                            <span className={`catalog-status ${m.type === 'RECEIVE' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : m.type === 'RETURN' ? 'bg-sky-50 text-sky-700 border-sky-200' : m.type === 'ISSUE' ? 'bg-rose-50 text-rose-700 border-rose-200' : m.type === 'TRANSFER' ? 'bg-amber-50 text-amber-700 border-amber-200' : m.type === 'ADJUST' ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-slate-100 text-slate-700 border-slate-200'}`}>{m.type}</span>
+                            <span className="font-semibold">{m.quantity}</span>
+                          </div>
                         </td>
-                        <td className="py-4 px-5">
-                          <div className="text-xs font-bold text-slate-900">{m.warehouse?.name || (m.type === 'TRANSFER' || m.type === 'RETURN' ? 'Transfer / Return Log' : 'Master Placement')}</div>
-                          <div className="text-[10px] font-medium text-slate-500 mt-1">Ref: {m.reference || 'N/A'} | User: {m.user} | Bal: {m.previousStock} → {m.newStock}</div>
-                          {m.remarks && <div className="text-[10px] font-bold text-sky-700 mt-1 uppercase bg-sky-50 inline-block px-1.5 py-0.5 rounded">{m.remarks}</div>}
+                        <td>
+                          <div className="font-semibold">{m.warehouse?.name || (m.type === 'TRANSFER' || m.type === 'RETURN' ? 'Transfer / Return Log' : 'Master Placement')}</div>
+                          <div className="catalog-meta">Ref: {m.reference || 'N/A'} | User: {m.user} | Bal: {m.previousStock} → {m.newStock}</div>
+                          {m.remarks && <div className="catalog-meta">{m.remarks}</div>}
                         </td>
                       </tr>
                     ))}
-                    {filteredMovements.length === 0 && <tr><td colSpan={4} className="py-12 text-center text-sm font-medium text-slate-400 uppercase">No movements match current filters.</td></tr>}
+                    {filteredMovements.length === 0 && <tr><td colSpan={4} className="catalog-empty text-center">No movements match current filters.</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -1558,110 +1725,123 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
 
       {/* VIEW: WAREHOUSES */}
           {activeView === 'warehouses' && (
-            <div className="catalog-warehouses flex flex-col h-full w-full max-w-[1600px] mx-auto animate-in fade-in duration-300 space-y-4 p-4 sm:p-6 min-h-0">
-              <div className="catalog-warehouse-toolbar flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm shrink-0">
-                 
-                 {/* SEARCH BAR MOVED HERE */}
-                 <div className="relative w-full sm:w-80 shrink-0">
-                   <svg className="w-5 h-5 absolute left-3 top-2.5 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
-                   <input type="text" placeholder="SEARCH HUBS OR ITEMS..." value={warehouseSearchQuery} onChange={(e) => setWarehouseSearchQuery(e.target.value)} className="w-full pl-10 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold uppercase outline-none focus:ring-2 focus:ring-blue-500 transition-shadow shadow-sm" />
-                 </div>
-                 
-                 {/* Compact Action Buttons */}
-                 <div className="flex flex-wrap gap-2 w-full sm:w-auto">
-                   {isAuthorizedAdmin && ( <button onClick={() => { setEditingWarehouseId(null); setWarehouseForm({name: '', address: '', status: 'Active'}); setActiveWarehouseModal('REGISTER'); }} className="px-4 py-2 bg-blue-600 text-white rounded-lg font-bold uppercase text-[10px] shadow-sm hover:bg-blue-700 transition-colors">+ Register</button> )}
-                   <button onClick={() => setActiveWarehouseModal('ADJUST')} className="px-4 py-2 bg-indigo-600 text-white rounded-lg font-bold uppercase text-[10px] shadow-sm hover:bg-indigo-700 transition-colors">Adjust Stock</button>
-                   <button onClick={() => setActiveWarehouseModal('TRANSFER')} className="px-4 py-2 bg-amber-500 text-white rounded-lg font-bold uppercase text-[10px] shadow-sm hover:bg-amber-600 transition-colors">Transfer</button>
-                 </div>
+            <div className="catalog-warehouses catalog-data-view">
+              <div className="catalog-warehouse-toolbar catalog-data-toolbar">
+                <div className="catalog-search relative w-full sm:w-72">
+                  <svg className="absolute text-slate-400" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
+                  <input
+                    type="search"
+                    aria-label="Search warehouses or items"
+                    placeholder="Search hubs or items"
+                    value={warehouseSearchQuery}
+                    onChange={(e) => setWarehouseSearchQuery(e.target.value)}
+                    className="w-full bg-white border"
+                  />
+                </div>
+                <div className="catalog-actions flex flex-wrap">
+                  {isAuthorizedAdmin && (
+                    <button type="button" onClick={() => { setEditingWarehouseId(null); setWarehouseForm({name: '', address: '', status: 'Active'}); setActiveWarehouseModal('REGISTER'); }} className="bg-blue-600 text-white hover:bg-blue-700">+ Register</button>
+                  )}
+                  <button type="button" onClick={() => setActiveWarehouseModal('ADJUST')} className="border border-slate-300 bg-white text-slate-700 hover:bg-slate-50">Adjust Stock</button>
+                  <button type="button" onClick={() => setActiveWarehouseModal('TRANSFER')} className="border border-slate-300 bg-white text-slate-700 hover:bg-slate-50">Transfer</button>
+                </div>
               </div>
-              {/* GRID ACCORDION LAYOUT */}
-              <div className="flex-1 overflow-y-auto min-h-0 pt-4 pb-12">
-                 {displayedWarehouses.length === 0 ? (
-                    <div className="text-center text-slate-400 font-bold py-12">No facilities found.</div>
-                 ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 items-start">
-                      {displayedWarehouses.map(w => {
-                        const whStocks = hubStock.filter(h => String(h.warehouseId) === String(w.id) && h.quantity > 0);
-                     const filteredWhStocks = whStocks.filter(stk => {
-  const p = products.find(prod => Number(prod.id) === Number(stk.productId) || String(prod.sku) === String(stk.sku));
-  
-  // 1. Filter by the local accordion search box
-  const localQ = (localAccordionSearch[w.id] || '').toLowerCase();
-  if (localQ && !(p?.name.toLowerCase().includes(localQ) || stk.sku.toLowerCase().includes(localQ))) {
-     return false;
-  }
+              <div className="directory-table-card directory-table-scroll catalog-grid-scroll" tabIndex={0} role="region" aria-label="Warehouses table">
+                <table className="catalog-data-table catalog-warehouse-table w-full text-left">
+                  <thead>
+                    <tr>
+                      <th scope="col">Warehouse</th>
+                      <th scope="col">Address</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {displayedWarehouses.length === 0 && (
+                      <tr><td colSpan={2} className="catalog-empty text-center text-slate-500">No facilities found.</td></tr>
+                    )}
+                    {displayedWarehouses.map(w => {
+                      const whStocks = hubStock.filter(h => String(h.warehouseId) === String(w.id) && h.quantity > 0);
+                      const localQuery = (localAccordionSearch[w.id] || '').toLowerCase();
+                      const globalQuery = warehouseSearchQuery.toLowerCase();
+                      const warehouseMatchesSearch = !globalQuery || w.name.toLowerCase().includes(globalQuery) || w.address.toLowerCase().includes(globalQuery);
+                      const filteredWhStocks = whStocks.map(stock => ({
+                        stock,
+                        product: products.find(p => Number(p.id) === Number(stock.productId) || String(p.sku) === String(stock.sku)),
+                      })).filter(({ stock, product }) => {
+                        const matches = (query: string) => product?.name.toLowerCase().includes(query) || stock.sku.toLowerCase().includes(query);
+                        return (!localQuery || matches(localQuery)) && (warehouseMatchesSearch || matches(globalQuery));
+                      });
+                      const isExpanded = expandedWarehouseId === w.id;
 
-  // 2. Existing global warehouse search logic
-  if (!warehouseSearchQuery) return true;
-  const q = warehouseSearchQuery.toLowerCase();
-  if (w.name.toLowerCase().includes(q) || w.address.toLowerCase().includes(q)) return true;
-  return p?.name.toLowerCase().includes(q) || stk.sku.toLowerCase().includes(q);
-});
-
-                        const isExpanded = expandedWarehouseId === w.id;
-
-                        return (
-                          <div key={w.id} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col transition-all duration-300">
-                             {/* ACCORDION HEADER */}
-                             <button 
-                               onClick={() => setExpandedWarehouseId(isExpanded ? null : w.id)}
-                               className="w-full px-5 py-4 flex items-center justify-between hover:bg-slate-50 transition-colors text-left"
-                             >
-                                <div className="flex-1 min-w-0 pr-4">
-                                   <div className="font-black text-slate-900 uppercase text-sm truncate">{w.name}</div>
-                                   <div className="text-[10px] font-bold text-slate-500 mt-1 truncate">{w.address || `WH-${w.id.toString().padStart(3, '0')}`}</div>
-                                </div>
-                                <div className="shrink-0 text-slate-400 bg-slate-100 p-2 rounded-full">
-                                  <svg className={`w-4 h-4 transform transition-transform duration-300 ${isExpanded ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M19 9l-7 7-7-7" />
-                                  </svg>
-                                </div>
-                             </button>
-
-                             {/* ACCORDION BODY (STOCKS) */}
-                             {isExpanded && (
-                               <div className="px-5 pb-5 pt-2 border-t border-slate-100 bg-slate-50 animate-in slide-in-from-top-2">
-                                 <div className="flex justify-between items-center mb-3 gap-3">
-  <div className="text-[9px] font-black text-slate-400 uppercase tracking-widest shrink-0">
-    Stored Assets ({filteredWhStocks.length})
-  </div>
-  <input 
-    type="text" 
-    placeholder="Filter this hub..." 
-    value={localAccordionSearch[w.id] || ''} 
-    onChange={(e) => setLocalAccordionSearch(prev => ({ ...prev, [w.id]: e.target.value }))} 
-    className="w-full max-w-[160px] px-2.5 py-1.5 bg-white border border-slate-200 rounded-md text-[10px] font-bold uppercase outline-none focus:border-slate-400 shadow-sm"
-  />
-</div>
-                                  <div className="flex flex-col gap-2 max-h-64 overflow-y-auto pr-1">
-                                    {whStocks.length === 0 ? ( 
-                                      <span className="text-xs text-slate-400 font-medium italic">Facility is currently empty.</span> 
-                                    ) : filteredWhStocks.length === 0 && warehouseSearchQuery ? ( 
-                                      <span className="text-xs text-slate-400 font-medium italic">No matching items inside.</span> 
-                                    ) : (
-                                      filteredWhStocks.map(stk => {
-                                        const p = products.find(prod => Number(prod.id) === Number(stk.productId) || String(prod.sku) === String(stk.sku));
-                                        return (
-                                          <div key={stk.id} className="flex justify-between items-center bg-white p-2.5 rounded-xl border border-slate-200 shadow-sm">
-                                         <div className="flex flex-col min-w-0 flex-1 mr-3 items-start">
-  <div className="text-xs font-bold uppercase text-slate-900 truncate w-full">{p?.name || stk.sku}</div>
-  <div className="mt-1.5 font-mono text-[10px] font-black text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-100 shadow-sm">{p?.sku}</div>
-</div>
-                                            <div className="text-xs font-black text-blue-700 bg-blue-50 px-2.5 py-1 rounded-lg border border-blue-100 shrink-0 shadow-sm">
-                                              {stk.quantity} <span className="text-[8px] text-blue-400">{p?.unit}</span>
-                                            </div>
-                                          </div>
-                                        )
-                                      })
-                                    )}
+                      return (
+                        <React.Fragment key={w.id}>
+                          <tr>
+                            <td>
+                              <button
+                                type="button"
+                                className="catalog-warehouse-toggle"
+                                aria-expanded={isExpanded}
+                                onClick={() => setExpandedWarehouseId(isExpanded ? null : w.id)}
+                              >
+                                <svg className="catalog-warehouse-caret" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="m6 9 6 6 6-6" /></svg>
+                                <span>{w.name}</span>
+                              </button>
+                            </td>
+                            <td>{w.address || 'WH-' + w.id.toString().padStart(3, '0')}</td>
+                          </tr>
+                          {isExpanded && (
+                            <tr className="catalog-warehouse-details">
+                              <td colSpan={2}>
+                                <div className="catalog-warehouse-stock-header">
+                                  <span className="font-semibold">Stored items ({filteredWhStocks.length})</span>
+                                  <div className="catalog-search relative">
+                                    <svg className="absolute text-slate-400" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
+                                    <input
+                                      type="search"
+                                      aria-label={'Filter items in ' + w.name}
+                                      placeholder="Filter this hub"
+                                      value={localAccordionSearch[w.id] || ''}
+                                      onChange={(e) => setLocalAccordionSearch(prev => ({ ...prev, [w.id]: e.target.value }))}
+                                      className="w-full bg-white border"
+                                    />
                                   </div>
-                               </div>
-                             )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                 )}
+                                </div>
+                                <table className="catalog-data-table catalog-warehouse-stock-table w-full text-left" aria-label={w.name + ' stock'}>
+                                  <thead>
+                                    <tr>
+                                      <th scope="col">Product</th>
+                                      <th scope="col">SKU</th>
+                                      <th scope="col">Barcode</th>
+                                      <th scope="col" className="text-right">Stock</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {filteredWhStocks.length === 0 && (
+                                      <tr><td colSpan={4} className="catalog-empty text-center text-slate-500">
+                                        {whStocks.length === 0 ? 'Facility is currently empty.' : 'No matching items inside.'}
+                                      </td></tr>
+                                    )}
+                                    {filteredWhStocks.map(({ stock, product }) => {
+                                      const sku = product?.sku || stock.sku;
+                                      const barcode = product?.barcode;
+                                      return (
+                                        <tr key={stock.id}>
+                                          <td className="catalog-product-name">{product?.name || stock.sku}</td>
+                                          <td><span className="catalog-item-code" title={sku}>{sku}</span></td>
+                                          <td>{barcode === sku ? 'Same as SKU' : barcode ? <span className="catalog-item-code catalog-barcode">{barcode}</span> : '—'}</td>
+                                          <td className="catalog-amount text-right">{stock.quantity} {product?.unit}</td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
@@ -1672,13 +1852,13 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
       {/* NEW P.O. PLACEMENT MODAL */}
       {placementPo && (
         <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[200] flex justify-center items-center p-4">
-          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl flex flex-col overflow-hidden max-h-[90vh] animate-in zoom-in-95 duration-200">
+          <div role="dialog" aria-modal="true" aria-labelledby="placement-dialog-title" className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl flex flex-col overflow-hidden max-h-[90vh] animate-in zoom-in-95 duration-200">
             <div className="p-6 border-b border-sky-100 flex justify-between items-center bg-sky-500 text-white shrink-0">
               <div>
-                <h3 className="text-xl font-black uppercase tracking-tight">Route Delivery: {placementPo.poNumber}</h3>
+                <h3 id="placement-dialog-title" className="text-xl font-black uppercase tracking-tight">Route Delivery: {placementPo.poNumber}</h3>
                 <p className="text-[10px] font-bold text-sky-100 uppercase tracking-widest mt-1">Assign arriving stock to specific facilities</p>
               </div>
-              <button onClick={() => setPlacementPo(null)} className="p-1.5 bg-black/10 hover:bg-black/20 rounded-full transition-colors">
+              <button onClick={() => setPlacementPo(null)} aria-label="Close stock placement" className="p-1.5 bg-black/10 hover:bg-black/20 rounded-full transition-colors">
                 <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
               </button>
             </div>
@@ -1694,7 +1874,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
                   <div key={item.id} className={`bg-white p-5 rounded-2xl border shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 ${!prodExists ? 'border-rose-200 bg-rose-50/30 opacity-70' : 'border-slate-200'}`}>
                     <div>
                       <div className="text-sm font-black uppercase text-slate-900">{item.productName}</div>
-                      <div className="text-[10px] font-bold text-slate-500 mt-1 uppercase tracking-widest">{item.sku}</div>
+                      <span className="catalog-item-code" title={'SKU: ' + item.sku}>{item.sku}</span>
                       {placementPo.goodsReceiptId && <div className="text-xs text-slate-500 mt-1">Batch: {item.batchNumber || '—'} · Expiry: {item.expirationDate?.slice(0, 10) || '—'}</div>}
                       {!prodExists && <div className="text-[10px] font-bold text-rose-500 mt-1 uppercase tracking-widest">NOT IN CATALOG - WILL BE SKIPPED</div>}
                     </div>
@@ -1728,7 +1908,7 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
       )}
 
       {/* BULK PRICING MODAL */}
-      {bulkPricingModal.isOpen && (
+      {isAuthorizedAdmin && bulkPricingModal.isOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[150] flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl shadow-2xl w-full max-w-sm flex flex-col animate-in zoom-in-95 duration-200 overflow-hidden">
             <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-amber-50">
@@ -1759,6 +1939,29 @@ export default function MasterInventory({ selectedCompany, loginUsername, API_BA
       )}
 
       {/* MODAL: ADD/EDIT PRODUCT */}
+      {manageCategories && isAuthorizedAdmin && workspaceCategories && (
+        <ProductCategoryManager
+          categories={workspaceCategories}
+          onCreate={saveCategory}
+          onUpdate={(id, changes) => saveCategory(changes, id)}
+          onMove={(id, changes) => saveCategory(changes, id)}
+          deleting={deletingCategory}
+          renderDelete={(category, disabled, onDeleted) => (
+            <ProductCategoryDelete
+              key={category.id}
+              category={category}
+              categories={categories}
+              productCount={category.productCount ?? products.filter((product) => categoryFor(product)?.id === category.id).length}
+              disabled={disabled}
+              onDelete={async (replacementId) => {
+                await deleteCategory(category, replacementId);
+                onDeleted();
+              }}
+            />
+          )}
+          onClose={() => setManageCategories(false)}
+        />
+      )}
       {productModal.isOpen && (
         <div className="item-editor-overlay">
           <div className="item-editor-dialog" role="dialog" aria-modal="true" aria-labelledby="item-editor-title">
