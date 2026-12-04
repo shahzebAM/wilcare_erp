@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Body,
+  Headers,
   Query,
   Delete,
   Param,
@@ -19,7 +20,20 @@ import {
   validateLocation,
 } from '../fulfillment/fulfillment.stock';
 import { integer, object, text } from '../importation/importation.validation';
-import { LegacyCompanyRecord, LegacyErpAccess, LegacyErpAuthGuard, LegacyReadModules } from '../auth/legacy-erp-auth.guard';
+import {
+  LegacyCompanyRecord,
+  LegacyErpAccess,
+  LegacyErpAuthGuard,
+  LegacyReadModules,
+  LegacySuperAdminOnly,
+} from '../auth/legacy-erp-auth.guard';
+import {
+  deleteProductCategory,
+  getProductCategories,
+  itemCategory,
+  productCategoryTransaction,
+  saveProductCategory,
+} from './product-categories';
 
 const productTextFields = [
   ['manufacturerPartNumber', 'Manufacturer part number', 100],
@@ -40,7 +54,7 @@ function catalogPurchasePrice(value: unknown): number | null {
   return typeof value === 'number' ? value || 0 : 0;
 }
 
-@Controller() 
+@Controller()
 @UseGuards(LegacyErpAuthGuard)
 @LegacyErpAccess('inventory')
 export class MasterInventoryController {
@@ -167,14 +181,16 @@ export class MasterInventoryController {
     try {
       const input = object(data);
       const company = text(input.company, 'Company', true, 100)!;
-      return await this.prisma.$transaction(async (tx) => {
+      return await productCategoryTransaction(this.prisma, async (tx) => {
         const details = await this.productDetails(tx, company, input);
+        const category = await itemCategory(tx, company, input);
         const product = await tx.product.create({
           data: {
             company,
             name: data.name,
             sku: data.sku,
-            category: data.category || 'General',
+            category: 'General',
+            ...category,
             purchasePrice: catalogPurchasePrice(input.purchasePrice),
             sellingPrice: parseFloat(data.sellingPrice) || 0,
             minQuantity: catalogQuantity(input.minQuantity, 10),
@@ -187,7 +203,7 @@ export class MasterInventoryController {
             cmdn: typeof input.cmdn === 'string' ? input.cmdn : null,
             createdAt: data.createdAt ? new Date(data.createdAt) : new Date(),
             ...details,
-          }
+          },
         });
 
         if (data.initialQuantity && parseInt(data.initialQuantity) > 0) {
@@ -213,7 +229,12 @@ export class MasterInventoryController {
         return product;
       });
     } catch (error: any) {
-      if (error instanceof BadRequestException) throw error;
+      if (
+        error instanceof BadRequestException ||
+        error instanceof ConflictException
+      ) {
+        throw error;
+      }
       throw new Error(`Unified Product Creation Error: ${error.message}`);
     }
   }
@@ -223,6 +244,40 @@ export class MasterInventoryController {
   async findAllProducts(@Query('company') company: string) {
     if (!company) return [];
     return this.prisma.product.findMany({ where: { company }, orderBy: { id: 'desc' } });
+  }
+
+  @Get('products/categories')
+  findProductCategories(@Query('company') company: string) {
+    return getProductCategories(this.prisma, company);
+  }
+
+  @Post('products/categories')
+  @LegacySuperAdminOnly()
+  createProductCategory(
+    @Headers('x-company') company: string,
+    @Body() input: unknown,
+  ) {
+    return saveProductCategory(this.prisma, company, input);
+  }
+
+  @Patch('products/categories/:id')
+  @LegacySuperAdminOnly()
+  changeProductCategory(
+    @Headers('x-company') company: string,
+    @Param('id') id: string,
+    @Body() input: unknown,
+  ) {
+    return saveProductCategory(this.prisma, company, input, id);
+  }
+
+  @Delete('products/categories/:id')
+  @LegacySuperAdminOnly()
+  removeProductCategory(
+    @Headers('x-company') company: string,
+    @Param('id') id: string,
+    @Body() input: unknown,
+  ) {
+    return deleteProductCategory(this.prisma, company, id, input);
   }
 
   @Get('products/supplier-options')
@@ -255,6 +310,7 @@ export class MasterInventoryController {
     delete (cleanData as Record<string, unknown>).preferredSupplier;
     delete (cleanData as Record<string, unknown>).parentProduct;
     delete (cleanData as Record<string, unknown>).childProducts;
+    delete (cleanData as Record<string, unknown>).productCategory;
 
     if (cleanData.createdAt)
       cleanData.createdAt = new Date(cleanData.createdAt);
@@ -263,62 +319,71 @@ export class MasterInventoryController {
     if (cleanData.sellingPrice !== undefined)
       cleanData.sellingPrice = parseFloat(cleanData.sellingPrice) || 0;
     const input = object(cleanData);
+    const categoryInput = {
+      category: input.category,
+      productCategoryId: input.productCategoryId,
+    };
+    delete input.category;
+    delete input.productCategoryId;
     if (input.purchasePrice !== undefined)
       input.purchasePrice = catalogPurchasePrice(input.purchasePrice);
     if (input.minQuantity !== undefined)
       input.minQuantity = catalogQuantity(input.minQuantity, 10);
     if (input.reorderLevel !== undefined)
       input.reorderLevel = catalogQuantity(input.reorderLevel, 20);
-    return this.prisma.$transaction(
-      async (tx) => {
-        const product = await tx.product.findUnique({
-          where: { id: Number(id) },
-        });
-        if (!product) throw new NotFoundException('Product not found.');
-        const workspace = (cleanData as Record<string, unknown>).company;
-        if (workspace !== undefined && workspace !== product.company) {
+    return productCategoryTransaction(this.prisma, async (tx) => {
+      const product = await tx.product.findUnique({
+        where: { id: Number(id) },
+      });
+      if (!product) throw new NotFoundException('Product not found.');
+      const workspace = (cleanData as Record<string, unknown>).company;
+      if (workspace !== undefined && workspace !== product.company) {
+        throw new BadRequestException(
+          'A product cannot move to another workspace.',
+        );
+      }
+      const details = await this.productDetails(
+        tx,
+        product.company,
+        input,
+        product.id,
+      );
+      const category = await itemCategory(
+        tx,
+        product.company,
+        categoryInput,
+        product,
+      );
+      if (currentStock !== undefined) {
+        const quantity = Number(currentStock);
+        if (
+          (typeof currentStock !== 'number' &&
+            typeof currentStock !== 'string') ||
+          String(currentStock).trim() === '' ||
+          !Number.isSafeInteger(quantity)
+        ) {
           throw new BadRequestException(
-            'A product cannot move to another workspace.',
+            'Stock must be a non-negative whole quantity.',
           );
         }
-        const details = await this.productDetails(
-          tx,
-          product.company,
-          input,
-          product.id,
-        );
-        if (currentStock !== undefined) {
-          const quantity = Number(currentStock);
-          if (
-            (typeof currentStock !== 'number' &&
-              typeof currentStock !== 'string') ||
-            String(currentStock).trim() === '' ||
-            !Number.isSafeInteger(quantity)
-          ) {
-            throw new BadRequestException(
-              'Stock must be a non-negative whole quantity.',
-            );
-          }
-          if (quantity !== product.currentStock) {
-            await lockProduct(tx, product.company, product.id);
-            await assertLegacyStockFloor(
-              tx,
-              product.company,
-              product.id,
-              'MASTER',
-              quantity,
-            );
-            await this.assertUntrackedMutation(tx, product.company, product.id);
-          }
-          cleanData.currentStock = quantity;
+        if (quantity !== product.currentStock) {
+          await lockProduct(tx, product.company, product.id);
+          await assertLegacyStockFloor(
+            tx,
+            product.company,
+            product.id,
+            'MASTER',
+            quantity,
+          );
+          await this.assertUntrackedMutation(tx, product.company, product.id);
         }
-        return tx.product.update({
-          where: { id: product.id },
-          data: { ...input, ...details },
-        });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-    );
+        cleanData.currentStock = quantity;
+      }
+      return tx.product.update({
+        where: { id: product.id },
+        data: { ...input, ...details, ...category },
+      });
+    });
   }
 
   @Delete('products/:id')
